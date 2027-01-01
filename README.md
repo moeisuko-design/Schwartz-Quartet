@@ -168,9 +168,9 @@ Protects you from phishing and malware links directly inside the browser engine 
 
 - ### List Tools
     - Scientific Calculator
-    - Window Pop-out / Split Workflow
-    - Study Timer (Up coming)
-    - Translate (Up coming)
+    - Window Pop-out
+    - Study Timer
+    - Translate
     - Vanishing Pen (Up coming)
 
 # Credit
