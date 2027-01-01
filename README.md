@@ -171,6 +171,7 @@ Protects you from phishing and malware links directly inside the browser engine 
     - Window Pop-out
     - Study Timer
     - Translate
+    - Quick Note
     - Vanishing Pen (Up coming)
 
 # Credit
