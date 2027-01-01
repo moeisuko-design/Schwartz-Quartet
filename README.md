@@ -8,7 +8,7 @@ title: Schwartz Quartet
 
 # Schwartz Quartet
 
-Schwartz Quartet is a Lightweight Workspace. Built with Rust, a built-in browser and useful tools for studying and daily tasks in one single app. Our primary goal is lightweight, low-RAM usage, focused on studying, and privacy.
+Schwartz Quartet is a Lightweight Workspace and Opensource. Primary Built with Rust, a built-in browser and useful tools for studying and daily tasks in one single app. Our primary goal is lightweight, low-RAM usage, focused on studying, and privacy.
 
 Schwartz Quartet คือโปรแกรมพื้นที่ทำงานเพื่อการเรียนขนาดเบา พัฒนาด้วยภาษา Rust พร้อมเบราว์เซอร์และเครื่องมือในตัวแอปสำหรับการศึกษาและการทํางานในชีวิตประจําวัน จุดประสงค์หลักคือ เบา ใช้หน่วยความจำต่ำ การเรียน และความเป็นส่วนตัว
 
