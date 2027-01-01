@@ -172,6 +172,27 @@ impl CoreDb { //เปิดไฟล์ meitnerium.db จริงบนเค�
         Ok(changed > 0)
     }
 
+    pub fn remove_recent_file_by_path(&self, path: &str) -> DbResult<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM recent_files WHERE lower(path) = lower(?1)",
+            params![path],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn rename_recent_file(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        new_title: &str,
+    ) -> DbResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE recent_files SET path = ?1, title = ?2 WHERE lower(path) = lower(?3)",
+            params![new_path, new_title, old_path],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn upsert_bookmark( //Bookmark Section ตัวจัดการฐานข้อมูล SQLite - Moei
         &self,
         url: &str,
@@ -498,12 +519,12 @@ mod tests {
 
         db.record_history("https://doc.rust-lang.org/book/", "The Rust Book")
             .unwrap();
-        db.record_history("https://en.wikipedia.org/wiki/Meitnerium", "Meitnerium")
+        db.record_history("https://en.wikipedia.org/wiki/Schwartz_Quartet", "Schwartz Quartet")
             .unwrap();
 
         let recent = db.list_history(10).unwrap();
         assert_eq!(recent.len(), 2);
-        assert_eq!(recent[0].title, "Meitnerium");
+        assert_eq!(recent[0].title, "Schwartz Quartet");
 
         let hits = db.search_history("rust", 10).unwrap();
         assert_eq!(hits.len(), 1);
@@ -517,11 +538,17 @@ mod tests {
     fn settings_roundtrip() { //AppSetting
         let db = CoreDb::open_in_memory().expect("open in-memory db");
         let defaults = db.load_settings().unwrap();
+        assert!(defaults.edge_peek_enabled);
         assert!(defaults.adblock_enabled);
         assert!(!defaults.study_focus_enabled);
+        assert!(!defaults.developer_tools_enabled);
+        assert!(!defaults.ai_agent_enabled);
 
         let mut custom = defaults; //เดะเปลี่ยนจะคิดอีกที ไม่แน่
+        custom.edge_peek_enabled = false;
         custom.study_focus_enabled = true;
+        custom.developer_tools_enabled = true;
+        custom.ai_agent_enabled = true;
         custom.ai_model = "qwen2.5:7b".to_string();
         db.save_settings(&custom).unwrap();
 
@@ -535,14 +562,26 @@ mod tests {
         db.conn
             .execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)",
-                params![SETTINGS_KEY, r#"{"adblock_enabled":false}"#],
+                params![
+                    SETTINGS_KEY,
+                    r#"{"adblock_enabled":false,"tool_vanishing_pen_enabled":false}"#
+                ],
             )
             .unwrap();
 
         let loaded = db.load_settings().unwrap();
+        assert!(loaded.edge_peek_enabled);
         assert!(!loaded.adblock_enabled);
+        assert!(!loaded.tool_quick_note_enabled);
         assert!(loaded.phishing_protection_enabled);
+        assert!(!loaded.developer_tools_enabled);
+        assert!(!loaded.ai_agent_enabled);
         assert_eq!(loaded.default_search_engine, "duckduckgo");
+        assert_eq!(loaded.active_background, "Ama Dablam.webp");
+        assert_eq!(loaded.keybind_search, "Alt+F");
+        assert_eq!(loaded.keybind_calculator, "Alt+C");
+        assert_eq!(loaded.keybind_translator, "Alt+T");
+        assert_eq!(loaded.keybind_timer, "Alt+G");
     }
 
     #[test]

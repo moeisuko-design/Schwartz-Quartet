@@ -2,12 +2,14 @@
   let {
     slotIndex,
     hex,
+    onPreview,
     onChange,
     onReset,
     onClose,
   }: {
     slotIndex: number;
     hex: string;
+    onPreview?: (previewHex: string) => void;
     onChange: (nextHex: string) => void;
     onReset: () => void;
     onClose: () => void;
@@ -68,6 +70,10 @@
   let dragging = false;
   let lastSyncedHex = "";
 
+  // Cache the 156x156 HSV wheel pixels and only recompute when Brightness (val) changes.
+  let cachedWheelData: ImageData | null = null;
+  let cachedValBucket = -1;
+
   $effect(() => {
     const incoming = hex.toLowerCase();
     if (incoming !== lastSyncedHex) {
@@ -80,16 +86,17 @@
     }
   });
 
-  function drawWheel(cv: HTMLCanvasElement, h: number, s: number, v: number) {
-    const ctx = cv.getContext("2d");
-    if (!ctx) return;
+  function ensureWheelImageData(ctx: CanvasRenderingContext2D, v: number): ImageData {
+    const valBucket = Math.round(clamp(v, 0, 1) * 255);
+    if (cachedWheelData && cachedValBucket === valBucket) {
+      return cachedWheelData;
+    }
     const size = WHEEL_SIZE;
-    cv.width = size;
-    cv.height = size;
     const cx = size / 2;
     const cy = size / 2;
     const img = ctx.createImageData(size, size);
     const data = img.data;
+    const vNorm = valBucket / 255;
 
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
@@ -101,9 +108,9 @@
         const pxH = (angle + 360) % 360;
         const pxS = clamp(dist / RADIUS, 0, 1);
 
-        const c = v * pxS;
+        const c = vNorm * pxS;
         const xx = c * (1 - Math.abs(((pxH / 60) % 2) - 1));
-        const m = v - c;
+        const m = vNorm - c;
         let r = 0;
         let g = 0;
         let b = 0;
@@ -121,6 +128,19 @@
         data[off + 3] = 255;
       }
     }
+
+    cachedWheelData = img;
+    cachedValBucket = valBucket;
+    return img;
+  }
+
+  function drawWheel(cv: HTMLCanvasElement, h: number, s: number, v: number) {
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+    const cx = WHEEL_SIZE / 2;
+    const cy = WHEEL_SIZE / 2;
+
+    const img = ensureWheelImageData(ctx, v);
     ctx.putImageData(img, 0, 0);
 
     // Subtle circular border
@@ -152,11 +172,18 @@
     }
   });
 
-  function commitColor(nextH: number, nextS: number, nextV: number) {
+  function previewColor(nextH: number, nextS: number, nextV: number) {
     hue = nextH;
     sat = nextS;
     val = nextV;
     const nextHex = hsvToHex(nextH, nextS, nextV);
+    hexInput = nextHex;
+    lastSyncedHex = nextHex;
+    onPreview?.(nextHex);
+  }
+
+  function commitCurrentColor() {
+    const nextHex = hsvToHex(hue, sat, val);
     hexInput = nextHex;
     lastSyncedHex = nextHex;
     onChange(nextHex);
@@ -172,7 +199,7 @@
     const nextH = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
     // If picking on a pitch-black slot (v == 0), lift brightness slightly so chosen hue is visible
     const nextV = val < 0.08 && nextS > 0.05 ? 0.85 : val;
-    commitColor(nextH, nextS, nextV);
+    previewColor(nextH, nextS, nextV);
   }
 
   function handleHexApply() {
@@ -194,7 +221,11 @@
 <div class="cw-popover" role="dialog" aria-label="Color Wheel">
   <div class="cw-head">
     <span>Slot #{slotIndex + 1} Color</span>
-    <button class="ghost" onclick={onClose} title="Close">x</button>
+    <button type="button" class="cw-close" onclick={onClose} title="Close" aria-label="Close Color Wheel">
+      <svg viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <path d="M3.2 3.2L10.8 10.8M10.8 3.2L3.2 10.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+      </svg>
+    </button>
   </div>
 
   <canvas
@@ -211,10 +242,20 @@
       if (dragging) pickAtEvent(e);
     }}
     onpointerup={(e) => {
+      if (!dragging) return;
       dragging = false;
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
+      commitCurrentColor();
+    }}
+    onpointercancel={(e) => {
+      if (!dragging) return;
+      dragging = false;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      commitCurrentColor();
     }}
   ></canvas>
 
@@ -227,8 +268,9 @@
       value={Math.round(val * 100)}
       oninput={(e) => {
         const nextV = Number((e.currentTarget as HTMLInputElement).value) / 100;
-        commitColor(hue, sat, nextV);
+        previewColor(hue, sat, nextV);
       }}
+      onchange={() => commitCurrentColor()}
     />
   </label>
 
@@ -247,26 +289,30 @@
   </div>
 
   <div class="cw-actions">
-    <button class="ghost" onclick={onReset} title="Restore default 8 colors">Reset</button>
-    <button class="primary" onclick={onClose}>Done</button>
+    <button type="button" class="cw-btn" onclick={onReset} title="Restore default 8 colors">Reset</button>
+    <button type="button" class="cw-btn primary" onclick={onClose}>Done</button>
   </div>
 </div>
 
 <style>
   .cw-popover {
     position: absolute;
-    top: 42px;
-    left: 260px;
+    top: 52px;
+    left: 50%;
+    transform: translateX(-24px);
     z-index: 60;
-    width: 184px;
-    padding: 8px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-strong);
+    width: 204px;
+    padding: 11px;
+    border-radius: 12px;
+    background: rgba(28, 29, 34, 0.97);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(18px);
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 8px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    gap: 9px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.56);
+    color: #f4f4f6;
   }
 
   .cw-head {
@@ -274,9 +320,33 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 600;
+    color: #f4f4f6;
+  }
+
+  .cw-close {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #a1a1aa;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .cw-close svg {
+    width: 12px;
+    height: 12px;
+  }
+
+  .cw-close:hover {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
   }
 
   .cw-canvas {
@@ -291,10 +361,9 @@
     width: 100%;
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    font-family: var(--font-mono);
-    font-size: 10px;
-    color: var(--text-muted);
+    gap: 3px;
+    font-size: 11px;
+    color: #9ca3af;
   }
 
   .cw-slider input {
@@ -310,21 +379,28 @@
   }
 
   .cw-preview {
-    width: 22px;
-    height: 22px;
-    border: 1px solid var(--border-strong);
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
     flex-shrink: 0;
   }
 
   .cw-hex-row input {
     flex: 1;
     min-width: 0;
-    padding: 3px 6px;
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text);
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: #1a1b20;
+    color: #f4f4f6;
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
+  }
+
+  .cw-hex-row input:focus {
+    border-color: rgba(255, 255, 255, 0.35);
   }
 
   .cw-actions {
@@ -334,9 +410,31 @@
     gap: 6px;
   }
 
-  .cw-actions button {
-    padding: 3px 8px;
-    font-size: 11px;
-    font-family: var(--font-mono);
+  .cw-btn {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 7px;
+    background: #27282d;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #e4e4e7;
+    font-size: 11.5px;
+    font-weight: 500;
+  }
+
+  .cw-btn:hover {
+    background: #33353e;
+    border-color: rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+  }
+
+  .cw-btn.primary {
+    background: #ffffff;
+    border-color: #ffffff;
+    color: #18191e;
+    font-weight: 600;
+  }
+
+  .cw-btn.primary:hover {
+    background: #e8e9ee;
   }
 </style>

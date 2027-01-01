@@ -1,0 +1,19 @@
+/target
+
+# Frontend
+/node_modules
+/dist
+/.svelte-kit
+
+# Local DB & caches
+*.db
+*.db-shm
+*.db-wal
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+
+# src-tauri
+src-tauri/gen/
+src-tauri/libs/

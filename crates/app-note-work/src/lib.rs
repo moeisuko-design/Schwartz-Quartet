@@ -11,7 +11,7 @@ pub mod spatial;
 pub mod storage;
 
 pub use crdt::{CrdtError, CrdtResult, NoteCrdt, WorkCrdt};
-pub use engine::{NoteEngine, ViewportVisibleSet, WorkEngine};
+pub use engine::{NoteEngine, NoteEraseOutcome, ViewportVisibleSet, WorkEngine};
 pub use input_adapter::{
     DEFAULT_ERASER_RADIUS, InputKey, Modifiers, MouseButton, RawInputEvent, WIN_DRAG_THRESHOLD_PX,
     WinNoteAdapter, WinWorkAdapter,
@@ -21,12 +21,15 @@ pub use pdf::{
     extract_pdfium_from_tgz, find_pdfium_library, pdfium_download_url, pdfium_library_filename,
     quantize_render_width, render_note_page_snapshot_png,
 };
-pub use pdf_export::{export_note_to_pdf_bytes, export_png_image_to_pdf_bytes};
+pub use pdf_export::{
+    export_note_to_pdf_bytes, export_note_to_pdf_bytes_with_overlays,
+    export_png_image_to_pdf_bytes,
+};
 pub use schema::{
     CalendarEvent, ChecklistItem, DEFAULT_PAGE_HEIGHT, DEFAULT_PAGE_WIDTH, EntityId, InkStroke,
-    NOTE_SCHEMA_VERSION, NoteDocument, NoteImportMode, NotePage, PageBackground, PenKind,
-    WORK_BOARD_PAGE_ID, WORK_SCHEMA_VERSION, WorkConnector, WorkDocument, WorkObject,
-    WorkObjectKind,
+    NOTE_SCHEMA_VERSION, NoteDocument, NoteImportMode, NotePage, NoteTextItem, PageBackground,
+    PenKind, WORK_BOARD_PAGE_ID, WORK_SCHEMA_VERSION, WorkConnector, WorkDocument, WorkObject,
+    WorkObjectKind, clip_polyline_by_circle, fountain_segment_widths,
 };
 pub use spatial::{EntityKind, SpatialEntry, SpatialHit, SpatialIndex};
 pub use storage::{
@@ -60,7 +63,7 @@ mod tests {
     #[test]
     fn portable_note_archive_v2_embeds_pdf_crdt_and_supports_manifest_only_load() {
         let mut dir = std::env::temp_dir();
-        dir.push(format!("meitnerium_note_test_{}", std::process::id()));
+        dir.push(format!("schwartz_quartet_note_test_{}", std::process::id()));
         let note_path = dir.join("lecture1.note");
 
         let mut engine = NoteEngine::new(NoteDocument::new_for_pdf(
@@ -152,7 +155,7 @@ mod tests {
     #[test]
     fn portable_work_archive_v2_roundtrips_objects_connectors_crdt_and_assets() {
         let mut dir = std::env::temp_dir();
-        dir.push(format!("meitnerium_work_test_{}", std::process::id()));
+        dir.push(format!("schwartz_quartet_work_test_{}", std::process::id()));
         let work_path = dir.join("physics.work");
 
         let mut engine = WorkEngine::new(WorkDocument::new("Physics Board"));
@@ -1150,5 +1153,277 @@ mod tests {
         // Undo restores the removed wire cleanly!
         assert!(engine.undo());
         assert_eq!(engine.doc.connectors.len(), 1);
+    }
+
+    #[test]
+    fn fountain_pen_thickens_downstrokes_and_keeps_upstrokes_at_base_width() {
+        let mut pts = Vec::new();
+        // Downstroke: y = 0 -> 60 (12 segments of +5)
+        for i in 0..=12 {
+            pts.push(StrokePoint {
+                x: 20.0,
+                y: i as f32 * 5.0,
+                pressure: 0.5,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                timestamp_ms: i as u64 * 8,
+            });
+        }
+        // Upstroke: y = 60 -> 0 (12 segments of -5)
+        for i in 1..=12 {
+            pts.push(StrokePoint {
+                x: 40.0,
+                y: 60.0 - i as f32 * 5.0,
+                pressure: 0.5,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                timestamp_ms: (12 + i) as u64 * 8,
+            });
+        }
+
+        let base = 2.0;
+        let widths = fountain_segment_widths(&pts, base);
+        assert_eq!(widths.len(), pts.len() - 1);
+
+        let peak_down = widths[11];
+        let end_up = *widths.last().unwrap();
+        assert!(
+            peak_down > base * 1.9,
+            "downstroke should thicken near ~2.15x base width, got {peak_down}"
+        );
+        assert!(
+            (end_up - base).abs() < 0.2,
+            "upstroke should return to ~base width ({base}), got {end_up}"
+        );
+    }
+
+    #[test]
+    fn partial_vector_eraser_splits_stroke_and_coalesces_drag_into_single_undo() {
+        let mut engine = NoteEngine::new(NoteDocument::new_blank(
+            "Partial Erase",
+            PageBackground::Blank,
+        ));
+        let page_id = engine.doc.pages[0].id.clone();
+
+        // Draw a long horizontal stroke from x=0 to x=200 at y=50
+        let pts: Vec<StrokePoint> = (0..=20).map(|i| spt(i as f32 * 10.0, 50.0)).collect();
+        let original = engine
+            .commit_stroke_batch(&page_id, &pts)
+            .expect("commit stroke");
+        assert_eq!(engine.doc.strokes.len(), 1);
+
+        // Erase only the middle [80..120] across two consecutive ticks in the same drag session (session_id=7)
+        let out1 = engine.erase_segment(
+            &page_id,
+            pt(90.0, 50.0),
+            pt(100.0, 50.0),
+            12.0,
+            true,
+            7,
+        );
+        assert_eq!(out1.removed_ids, vec![original.id.clone()]);
+        assert_eq!(out1.added_strokes.len(), 2, "stroke should split into left and right pieces");
+        assert_eq!(engine.doc.strokes.len(), 2);
+
+        // Second tick in the same drag session trims further right (session_id=7)
+        let out2 = engine.erase_segment(
+            &page_id,
+            pt(100.0, 50.0),
+            pt(120.0, 50.0),
+            12.0,
+            true,
+            7,
+        );
+        assert!(!out2.removed_ids.is_empty());
+        assert_eq!(engine.doc.strokes.len(), 2);
+
+        // Verify left piece ends near ~78 and right piece starts near ~132
+        let mut xs: Vec<(f32, f32)> = engine
+            .doc
+            .strokes
+            .values()
+            .map(|s| (s.points.first().unwrap().x, s.points.last().unwrap().x))
+            .collect();
+        xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(xs[0].0 <= 1.0 && xs[0].1 < 82.0, "left fragment bounds: {:?}", xs[0]);
+        assert!(xs[1].0 > 128.0 && xs[1].1 >= 199.0, "right fragment bounds: {:?}", xs[1]);
+
+        // ONE single Undo restores the exact original intact stroke!
+        assert!(engine.undo());
+        assert_eq!(engine.doc.strokes.len(), 1);
+        assert!(engine.doc.strokes.contains_key(&original.id));
+
+        // Redo reapplies the final post-drag split state cleanly!
+        assert!(engine.redo());
+        assert_eq!(engine.doc.strokes.len(), 2);
+        assert!(!engine.doc.strokes.contains_key(&original.id));
+    }
+
+    #[test]
+    fn partial_vector_eraser_scales_cleanly_with_2000_strokes() {
+        let mut engine = NoteEngine::new(NoteDocument::new_blank("Stress", PageBackground::Blank));
+        let page_id = engine.doc.pages[0].id.clone();
+
+        for i in 0..2_000 {
+            let y = (i as f32) * 2.0;
+            let pts = vec![spt(0.0, y), spt(50.0, y), spt(100.0, y), spt(150.0, y)];
+            let id = engine.doc.alloc_id();
+            let stroke = InkStroke::from_points(
+                id.clone(),
+                page_id.clone(),
+                PenKind::Ballpoint,
+                "#111111",
+                2.0,
+                1.0,
+                i,
+                pts,
+            );
+            engine.doc.strokes.insert(id, stroke);
+        }
+        engine.spatial.rebuild_from_note(&engine.doc);
+
+        let start = std::time::Instant::now();
+        let outcome = engine.erase_segment(
+            &page_id,
+            pt(70.0, 500.0),
+            pt(80.0, 500.0),
+            8.0,
+            true,
+            1,
+        );
+        let elapsed = start.elapsed();
+        assert!(!outcome.removed_ids.is_empty());
+        assert!(!outcome.added_strokes.is_empty());
+        assert!(
+            elapsed.as_millis() < 50,
+            "partial erase on 2000 strokes should be sub-millisecond, took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn compacted_crdt_snapshot_prunes_eraser_fragments_and_roundtrips() {
+        let mut engine = NoteEngine::new(NoteDocument::new_blank("Compact", PageBackground::Blank));
+        let page_id = engine.doc.pages[0].id.clone();
+
+        // Draw a long dense stroke across x = 0..600
+        let pts: Vec<StrokePoint> = (0..=120).map(|i| spt((i as f32) * 5.0, 100.0)).collect();
+        engine
+            .commit_stroke_batch(&page_id, &pts)
+            .expect("commit initial stroke");
+
+        // Simulate 30 consecutive 16ms partial-eraser drag ticks within one drag session
+        for i in 0..30 {
+            let x0 = 40.0 + (i as f32) * 14.0;
+            let x1 = x0 + 14.0;
+            engine.erase_segment(&page_id, pt(x0, 100.0), pt(x1, 100.0), 10.0, true, 42);
+        }
+
+        let full_snap = engine.export_crdt_snapshot().expect("full snapshot");
+        let compact_snap = engine
+            .export_crdt_snapshot_compacted()
+            .expect("compacted shallow snapshot");
+        assert!(
+            compact_snap.len() < full_snap.len(),
+            "expected shallow snapshot ({} bytes) < full snapshot ({} bytes)",
+            compact_snap.len(),
+            full_snap.len()
+        );
+
+        let mut restored =
+            NoteEngine::from_crdt_snapshot(&compact_snap).expect("load shallow snapshot");
+        assert_eq!(restored.doc.strokes.len(), engine.doc.strokes.len());
+        assert_eq!(restored.doc.title, "Compact");
+
+        // Ensure subsequent edits on a restored shallow snapshot still replicate cleanly to another peer
+        restored
+            .commit_stroke_batch(&page_id, &[spt(10.0, 200.0), spt(30.0, 210.0)])
+            .expect("commit post-restore stroke");
+        let next_snap = restored.export_crdt_snapshot().expect("export after edit");
+        let peer = NoteEngine::from_crdt_snapshot(&next_snap).expect("peer load");
+        assert_eq!(peer.doc.strokes.len(), restored.doc.strokes.len());
+    }
+
+    #[test]
+    fn note_and_work_text_items_support_crdt_and_undo_redo() {
+        // 1. .note text item
+        let mut note = NoteEngine::new(NoteDocument::new_blank("Text Note", PageBackground::Blank));
+        let page_id = note.doc.pages[0].id.clone();
+        let created = note.upsert_text(NoteTextItem {
+            page_id: page_id.clone(),
+            x: 80.0,
+            y: 120.0,
+            text: "สวัสดี Schwartz Quartet".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(created.color, "#000000");
+        assert!((created.font_size - 16.0).abs() < f32::EPSILON);
+
+        let mut edited = created.clone();
+        edited.color = "#2563eb".to_string();
+        edited.font_size = 24.0;
+        edited.bold = true;
+        edited.font_family = "serif".to_string();
+        note.upsert_text(edited.clone());
+
+        let snap = note.export_crdt_snapshot().expect("note crdt snapshot");
+        let restored = NoteEngine::from_crdt_snapshot(&snap).expect("restore note crdt");
+        let got = restored.doc.texts.get(&created.id).expect("text persisted");
+        assert_eq!(got.text, "สวัสดี Schwartz Quartet");
+        assert_eq!(got.color, "#2563eb");
+        assert!((got.font_size - 24.0).abs() < f32::EPSILON);
+        assert!(got.bold);
+        assert_eq!(got.font_family, "serif");
+
+        assert!(note.undo());
+        assert_eq!(note.doc.texts[&created.id].color, "#000000");
+        assert!(note.undo());
+        assert!(note.doc.texts.is_empty());
+        assert!(note.redo());
+        assert_eq!(note.doc.texts.len(), 1);
+
+        // 2. .work TextBox object
+        let mut work = WorkEngine::new(WorkDocument::new("Text Board"));
+        let id = work.add_object(
+            Rect2D {
+                x: 40.0,
+                y: 60.0,
+                width: 240.0,
+                height: 80.0,
+            },
+            WorkObjectKind::TextBox {
+                text: "Heading 1".to_string(),
+                color: "#000000".to_string(),
+                font_size: 16,
+                font_family: "mono".to_string(),
+                bold: true,
+                italic: false,
+                underline: true,
+                bg_color: "#f8f9fb".to_string(),
+            },
+        );
+        let wsnap = work.export_crdt_snapshot().expect("work crdt snapshot");
+        let wrestored = WorkEngine::from_crdt_snapshot(&wsnap).expect("restore work crdt");
+        match &wrestored.doc.objects[&id].kind {
+            WorkObjectKind::TextBox {
+                text,
+                color,
+                font_size,
+                font_family,
+                bold,
+                underline,
+                bg_color,
+                ..
+            } => {
+                assert_eq!(text, "Heading 1");
+                assert_eq!(color, "#000000");
+                assert_eq!(*font_size, 16);
+                assert_eq!(font_family, "mono");
+                assert!(*bold);
+                assert!(*underline);
+                assert_eq!(bg_color, "#f8f9fb");
+            }
+            other => panic!("expected TextBox, got {:?}", other),
+        }
     }
 }

@@ -47,6 +47,7 @@ export interface BrowserStateSnapshot {
   tabs: BrowserTabInfo[];
   active_tab_id: number | null;
   blocked_count: number;
+  html_fullscreen?: boolean;
 }
 
 export interface DownloadNotice {
@@ -85,7 +86,70 @@ export interface PendingWorkNote {
   content: string;
 }
 
+export interface CookieDomainSummary {
+  domain: string;
+  count: number;
+}
+
+export interface WorkspaceFileItem {
+  path: string;
+  title: string;
+  kind: "note" | "work" | "pdf";
+  modified_ms: number;
+  size_bytes: number;
+  pinned: boolean;
+  in_managed_save: boolean;
+}
+
+export interface WorkspaceUnsavedStatus {
+  note_dirty: boolean;
+  note_title: string;
+  work_dirty: boolean;
+  work_title: string;
+}
+
+export type SpotlightDispatchPayload =
+  | { kind: "search_web"; query: string; engine: string | null }
+  | { kind: "switch_tab"; tab_id: number }
+  | { kind: "open_file"; path: string; file_kind: string }
+  | { kind: "switch_module"; module: ModuleId };
+
+export interface SpotlightContextSnapshot {
+  target_window: string;
+  tabs: BrowserTabInfo[];
+  active_tab_id: number | null;
+  files: WorkspaceFileItem[];
+  bookmarks: Bookmark[];
+  history: HistoryEntry[];
+  settings: AppSettings;
+}
+
+export interface BackgroundItem {
+  file_name: string;
+  title: string;
+  is_default: boolean;
+  size_bytes: number;
+}
+
+export interface TimerStateSnapshot {
+  duration_ms: number;
+  remaining_ms: number;
+  end_at_ms: number | null;
+  status: "idle" | "running" | "paused" | "ringing";
+  label: string;
+}
+
+export interface CalendarPopupEvent {
+  id: string;
+  date: string;
+  time: string;
+  title: string;
+  notes: string;
+  color: string;
+}
+
 export interface AppSettings {
+  edge_peek_enabled: boolean;
   adblock_enabled: boolean;
   phishing_protection_enabled: boolean;
   study_focus_enabled: boolean;
@@ -94,10 +158,18 @@ export interface AppSettings {
   tool_popout_enabled: boolean;
   tool_timer_enabled: boolean;
   tool_translate_enabled: boolean;
-  tool_vanishing_pen_enabled: boolean;
+  tool_calendar_enabled: boolean;
+  tool_quick_note_enabled: boolean;
   developer_tools_enabled: boolean;
   show_fps: boolean;
+  ai_agent_enabled: boolean;
   default_search_engine: string;
+  active_background: string;
+  keybind_search: string;
+  keybind_calculator: string;
+  keybind_translator: string;
+  keybind_timer: string;
+  keybind_calendar: string;
   ai_provider: string;
   ai_endpoint: string;
   ai_model: string;
@@ -116,6 +188,7 @@ export interface DashboardSnapshot {
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
+  edge_peek_enabled: true,
   adblock_enabled: true,
   phishing_protection_enabled: true,
   study_focus_enabled: false,
@@ -124,10 +197,18 @@ export const DEFAULT_SETTINGS: AppSettings = {
   tool_popout_enabled: true,
   tool_timer_enabled: true,
   tool_translate_enabled: true,
-  tool_vanishing_pen_enabled: true,
-  developer_tools_enabled: true,
+  tool_calendar_enabled: true,
+  tool_quick_note_enabled: true,
+  developer_tools_enabled: false,
   show_fps: false,
+  ai_agent_enabled: false,
   default_search_engine: "duckduckgo",
+  active_background: "Ama Dablam.webp",
+  keybind_search: "Alt+F",
+  keybind_calculator: "Alt+C",
+  keybind_translator: "Alt+T",
+  keybind_timer: "Alt+G",
+  keybind_calendar: "Alt+K",
   ai_provider: "ollama",
   ai_endpoint: "http://127.0.0.1:11434",
   ai_model: "llama3.2",
@@ -163,6 +244,14 @@ export interface CalcEvalOutput {
   is_approx: boolean;
   assigned_var: string | null;
   state: CalcStateSnapshot;
+}
+
+export interface TranslateOutput {
+  translated_text: string;
+  detected_source_lang: string;
+  target_lang: string;
+  provider: string;
+  from_cache: boolean;
 }
 
 export type PenKind = "ballpoint" | "fountain" | "highlighter";
@@ -216,6 +305,22 @@ export interface InkStroke {
   bbox: Rect2D;
 }
 
+export interface NoteTextItem {
+  id: EntityId;
+  page_id: EntityId;
+  x: number;
+  y: number;
+  width: number;
+  text: string;
+  color: string;
+  font_size: number;
+  font_family: string;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  z_index: number;
+}
+
 export interface NoteStateSnapshot {
   doc_generation: number;
   file_path: string | null;
@@ -225,6 +330,7 @@ export interface NoteStateSnapshot {
   pdf_original_name: string | null;
   pages: NotePage[];
   strokes: InkStroke[];
+  texts: NoteTextItem[];
   selected_stroke_ids: EntityId[];
   selection_bounds: Rect2D | null;
   active_pen: PenKind;
@@ -241,6 +347,8 @@ export interface NoteDeltaPatch {
   can_redo: boolean;
   upserted_strokes: InkStroke[];
   removed_stroke_ids: EntityId[];
+  upserted_texts: NoteTextItem[];
+  removed_text_ids: EntityId[];
   added_pages: NotePage[];
   selected_stroke_ids: EntityId[] | null;
   selection_bounds: Rect2D | null | undefined;
@@ -282,7 +390,18 @@ export type WorkObjectKind =
   | { kind: "link"; url: string; title: string; description: string }
   | { kind: "photo"; asset_name: string; caption: string }
   | { kind: "folder"; title: string; child_ids: EntityId[]; collapsed: boolean }
-  | { kind: "note_import"; note_title: string; import: NoteImportMode };
+  | { kind: "note_import"; note_title: string; import: NoteImportMode }
+  | {
+      kind: "text_box";
+      text: string;
+      color: string;
+      font_size: number;
+      font_family: string;
+      bold: boolean;
+      italic: boolean;
+      underline: boolean;
+      bg_color: string;
+    };
 
 export interface WorkObject {
   id: EntityId;

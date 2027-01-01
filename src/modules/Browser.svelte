@@ -1,15 +1,13 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import SiteFavicon from "../components/SiteFavicon.svelte";
   import {
     aiBrowserSummarize,
     aiSendSummaryToWork,
     browserAction,
-    browserClearCookies,
-    browserClearHistory,
     browserCloseTab,
     browserGetState,
     browserHibernateTab,
-    browserListHistory,
     browserNavigate,
     browserOpenTab,
     browserReaderOutline,
@@ -22,8 +20,10 @@
     onBrowserDownloadStarted,
     onBrowserShortcut,
     onBrowserStateChanged,
+    revealFileInFolder,
     type BrowserShortcut,
   } from "../lib/api";
+  import { normalizeSearchEngine, SEARCH_ENGINES, type SearchEngineId } from "../lib/icons";
   import { shell } from "../lib/stores/shell.svelte";
   import type {
     AiSummarizeOutput,
@@ -31,17 +31,16 @@
     BrowserStateSnapshot,
     BrowserTabInfo,
     DownloadNotice,
-    HistoryEntry,
     PageSection,
     ReaderOutlineResponse,
   } from "../lib/types";
 
   let tabs = $state<BrowserTabInfo[]>([]);
   let activeTabId = $state<number | null>(null);
-  let blockedCount = $state(0);
   let omniboxValue = $state("");
   let omniboxFocused = $state(false);
-  let showHistory = $state(false);
+  let topBarHovered = $state(false);
+
   let showReader = $state(false);
   let readerLoading = $state(false);
   let readerOutline = $state<ReaderOutlineResponse | null>(null);
@@ -49,31 +48,63 @@
   let readerNotice = $state<string | null>(null);
   let aiSummarizing = $state(false);
   let aiSummary = $state<AiSummarizeOutput | null>(null);
-  let historyItems = $state<HistoryEntry[]>([]);
-  let privacyNotice = $state<string | null>(null);
-  let confirmClearHistory = $state(false);
-  let confirmClearCookies = $state(false);
-  let downloadToasts = $state<DownloadNotice[]>([]);
   let localError = $state<string | null>(null);
 
   let hostEl: HTMLDivElement | undefined;
-  let omniboxEl: HTMLInputElement | undefined;
+  let omniboxEl = $state<HTMLInputElement | undefined>(undefined);
+  let homeInputEl = $state<HTMLInputElement | undefined>(undefined);
   let unlistenState: (() => void) | null = null;
   let unlistenDownload: (() => void) | null = null;
   let unlistenShortcut: (() => void) | null = null;
   let resizeObserver: ResizeObserver | null = null;
-  let confirmTimer: ReturnType<typeof setTimeout> | null = null;
+  let topLeaveTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
   let readerScanSeq = 0;
 
   const activeTab = $derived(tabs.find((t) => t.id === activeTabId) ?? null);
+  const showingWebpage = $derived(
+    activeTab !== null && !activeTab.hibernated && activeTab.url !== "about:blank",
+  );
   const canBookmarkActive = $derived(
     activeTab !== null && /^https?:\/\//i.test(activeTab.url),
+  );
+  const isCurrentBookmarked = $derived(
+    activeTab !== null && shell.bookmarks.some((b) => b.url === activeTab.url),
+  );
+  const isSecureUrl = $derived(
+    activeTab !== null && activeTab.url.toLowerCase().startsWith("https://"),
+  );
+  const selectedEngine = $derived<SearchEngineId>(
+    normalizeSearchEngine(shell.settings.default_search_engine),
+  );
+  const aiAgentEnabled = $derived(
+    shell.settings.developer_tools_enabled && shell.settings.ai_agent_enabled,
+  );
+
+  $effect(() => {
+    if (!aiAgentEnabled) {
+      aiSummary = null;
+      aiSummarizing = false;
+    }
+  });
+
+  const topBarVisible = $derived(
+    showingWebpage &&
+      !shell.browserHtmlFullscreen &&
+      (shell.browserTopPeekOpen ||
+        topBarHovered ||
+        omniboxFocused ||
+        showReader ||
+        shell.downloadsOpen),
+  );
+
+  const inProgressDownloads = $derived(
+    shell.downloads.filter((d) => d.state === "in_progress").length,
   );
 
   function readBounds(): BrowserBounds {
     if (!hostEl) {
-      return { x: 0, y: 114, width: 1000, height: 640 };
+      return { x: 0, y: 74, width: 1000, height: 640 };
     }
     const r = hostEl.getBoundingClientRect();
     return {
@@ -87,7 +118,7 @@
   function applySnapshot(snapshot: BrowserStateSnapshot) {
     tabs = snapshot.tabs;
     activeTabId = snapshot.active_tab_id;
-    blockedCount = snapshot.blocked_count;
+    shell.syncBrowserSnapshot(snapshot);
     const current = snapshot.tabs.find((t) => t.id === snapshot.active_tab_id);
     if (!omniboxFocused) {
       omniboxValue = current && current.url !== "about:blank" ? current.url : "";
@@ -126,6 +157,20 @@
       changedNotice && showReader ? "Page changed — click Scan to refresh." : null;
   }
 
+  function handleEngineChange(nextEngine: string) {
+    void shell.updateSettings({
+      ...shell.settings,
+      default_search_engine: normalizeSearchEngine(nextEngine),
+    });
+  }
+
+  function toggleStudyFocus() {
+    void shell.updateSettings({
+      ...shell.settings,
+      study_focus_enabled: !shell.settings.study_focus_enabled,
+    });
+  }
+
   async function handleOpenNewTab(initialInput = "") {
     resetReaderState(true);
     await runSafely(async () => {
@@ -133,19 +178,21 @@
       applySnapshot(snap);
     });
     if (!initialInput.trim()) {
+      omniboxValue = "";
       requestAnimationFrame(() => {
-        omniboxEl?.focus();
-        omniboxEl?.select();
+        homeInputEl?.focus();
       });
     }
   }
 
-  async function handleOmniboxSubmit(e: SubmitEvent) {
-    e.preventDefault();
-    const input = omniboxValue.trim();
+  async function handleNavigateOrOpen(rawInput: string) {
+    const input = rawInput.trim();
     if (!input) return;
     omniboxFocused = false;
+    topBarHovered = false;
+    shell.browserTopPeekOpen = false;
     resetReaderState(true);
+
     if (activeTabId === null) {
       await handleOpenNewTab(input);
       return;
@@ -155,6 +202,12 @@
       const snap = await browserNavigate(id, input);
       applySnapshot(snap);
     });
+    requestAnimationFrame(() => void syncBounds());
+  }
+
+  async function handleOmniboxSubmit(e: SubmitEvent) {
+    e.preventDefault();
+    await handleNavigateOrOpen(omniboxValue);
   }
 
   async function handleSwitchTab(tabId: number) {
@@ -165,10 +218,10 @@
       const snap = await browserSwitchTab(tabId);
       applySnapshot(snap);
     });
+    requestAnimationFrame(() => void syncBounds());
   }
 
-  async function handleCloseTab(e: MouseEvent, tabId: number) {
-    e.stopPropagation();
+  async function handleCloseTab(tabId: number) {
     if (tabId === activeTabId) {
       resetReaderState(true);
     }
@@ -178,8 +231,7 @@
     });
   }
 
-  async function handleHibernateTab(e: MouseEvent, tabId: number) {
-    e.stopPropagation();
+  async function handleHibernateTab(tabId: number) {
     await runSafely(async () => {
       const snap = await browserHibernateTab(tabId);
       applySnapshot(snap);
@@ -203,48 +255,17 @@
 
   async function handleBookmarkCurrent() {
     if (!activeTab || !/^https?:\/\//i.test(activeTab.url)) return;
-    await shell.addBookmark(activeTab.url, activeTab.title, "Browser");
-  }
-
-  function resetPrivacyConfirm() {
-    confirmClearHistory = false;
-    confirmClearCookies = false;
-    if (confirmTimer !== null) {
-      clearTimeout(confirmTimer);
-      confirmTimer = null;
-    }
-  }
-
-  function armPrivacyConfirm(kind: "history" | "cookies") {
-    resetPrivacyConfirm();
-    if (kind === "history") {
-      confirmClearHistory = true;
+    const existing = shell.bookmarks.find((b) => b.url === activeTab.url);
+    if (existing) {
+      await shell.deleteBookmark(existing.id);
     } else {
-      confirmClearCookies = true;
+      await shell.addBookmark(activeTab.url, activeTab.title, "Browser");
     }
-    confirmTimer = setTimeout(() => {
-      resetPrivacyConfirm();
-    }, 4000);
-  }
-
-  async function toggleHistory() {
-    showHistory = !showHistory;
-    if (showHistory) {
-      showReader = false;
-    }
-    resetPrivacyConfirm();
-    privacyNotice = null;
-    if (showHistory) {
-      await runSafely(async () => {
-        historyItems = await browserListHistory(50);
-      });
-    }
-    requestAnimationFrame(() => void syncBounds());
   }
 
   async function scanActivePage() {
     const tab = activeTab;
-    if (!tab || tab.hibernated) return;
+    if (!tab || tab.hibernated || tab.url === "about:blank") return;
     const id = tab.id;
     const seq = ++readerScanSeq;
     readerLoading = true;
@@ -264,7 +285,7 @@
   async function toggleReader() {
     showReader = !showReader;
     if (showReader) {
-      showHistory = false;
+      shell.downloadsOpen = false;
       requestAnimationFrame(() => void syncBounds());
       await scanActivePage();
     } else {
@@ -272,6 +293,14 @@
       readerNotice = null;
       requestAnimationFrame(() => void syncBounds());
     }
+  }
+
+  function toggleDownloadsPanel() {
+    shell.downloadsOpen = !shell.downloadsOpen;
+    if (shell.downloadsOpen) {
+      showReader = false;
+    }
+    requestAnimationFrame(() => void syncBounds());
   }
 
   async function openReaderSection(sectionId: number) {
@@ -288,13 +317,9 @@
     readerNotice = null;
     await runSafely(async () => {
       const res = await aiBrowserSummarize(sectionId);
-      if (!disposed) {
-        aiSummary = res;
-      }
+      if (!disposed) aiSummary = res;
     });
-    if (!disposed) {
-      aiSummarizing = false;
-    }
+    if (!disposed) aiSummarizing = false;
   }
 
   async function copyAiSummary() {
@@ -310,7 +335,7 @@
     const { title, source_url, summary } = aiSummary;
     await runSafely(async () => {
       await aiSendSummaryToWork(title, source_url, summary);
-      readerNotice = "AI summary queued for .work board!";
+      readerNotice = "AI summary queued for .work board.";
     });
   }
 
@@ -334,70 +359,8 @@
     });
   }
 
-  async function handleClearHistory() {
-    if (!confirmClearHistory) {
-      armPrivacyConfirm("history");
-      return;
-    }
-    resetPrivacyConfirm();
-    await runSafely(async () => {
-      const removed = await browserClearHistory();
-      historyItems = [];
-      privacyNotice = `Cleared ${removed} history entries.`;
-    });
-  }
-
-  async function handleClearCookies() {
-    if (!confirmClearCookies) {
-      armPrivacyConfirm("cookies");
-      return;
-    }
-    resetPrivacyConfirm();
-    await runSafely(async () => {
-      await browserClearCookies();
-      privacyNotice = "All WebView2 cookies cleared.";
-    });
-  }
-
-  async function openHistoryUrl(url: string) {
-    resetReaderState(true);
-    if (activeTabId === null) {
-      await handleOpenNewTab(url);
-    } else {
-      const id = activeTabId;
-      await runSafely(async () => {
-        const snap = await browserNavigate(id, url);
-        applySnapshot(snap);
-      });
-    }
-  }
-
-  function toggleStudyFocus() {
-    void shell.updateSettings({
-      ...shell.settings,
-      study_focus_enabled: !shell.settings.study_focus_enabled,
-    });
-  }
-
-  function upsertDownloadToast(notice: DownloadNotice) {
-    const idx = downloadToasts.findIndex((t) => t.id === notice.id);
-    if (idx >= 0) {
-      downloadToasts = downloadToasts.map((t, i) => (i === idx ? notice : t));
-    } else {
-      downloadToasts = [...downloadToasts, notice].slice(-4);
-    }
-  }
-
-  function dismissDownloadToast(id: number) {
-    downloadToasts = downloadToasts.filter((t) => t.id !== id);
-    requestAnimationFrame(() => {
-      if (!disposed) void syncBounds();
-    });
-  }
-
   async function openDownloadedPdfInNote(notice: DownloadNotice) {
-    downloadToasts = downloadToasts.filter((t) => t.id !== notice.id);
-    await shell.recordRecentFile(notice.file_path, notice.file_name, "note");
+    shell.downloadsOpen = false;
     await shell.openFileInNoteWork(notice.file_path);
   }
 
@@ -423,29 +386,34 @@
     void handleSwitchTab(tabs[clamped].id);
   }
 
-  function handleShortcut(action: BrowserShortcut) {
-    if (action === "new_tab") {
-      void handleOpenNewTab("");
-    } else if (action === "close_tab") {
-      if (activeTabId !== null) {
-        const id = activeTabId;
-        resetReaderState(true);
-        void runSafely(async () => {
-          const snap = await browserCloseTab(id);
-          applySnapshot(snap);
-        });
-      }
-    } else if (action === "reopen_tab") {
-      void handleReopenClosedTab();
-    } else if (action === "focus_omnibox") {
-      omniboxEl?.focus();
-      omniboxEl?.select();
+  function focusUrlInput() {
+    if (showingWebpage) {
+      shell.browserTopPeekOpen = true;
       requestAnimationFrame(() => {
         if (!disposed) {
           omniboxEl?.focus();
           omniboxEl?.select();
         }
       });
+    } else {
+      requestAnimationFrame(() => {
+        if (!disposed) {
+          homeInputEl?.focus();
+          homeInputEl?.select();
+        }
+      });
+    }
+  }
+
+  function handleShortcut(action: BrowserShortcut) {
+    if (action === "new_tab") {
+      void handleOpenNewTab("");
+    } else if (action === "close_tab") {
+      if (activeTabId !== null) void handleCloseTab(activeTabId);
+    } else if (action === "reopen_tab") {
+      void handleReopenClosedTab();
+    } else if (action === "focus_omnibox") {
+      focusUrlInput();
     } else if (action === "reload") {
       void handleNavAction("reload");
     } else if (action === "back") {
@@ -460,6 +428,10 @@
       jumpToTabIndex(-1);
     } else if (action === "toggle_calc") {
       void shell.toggleCalculator();
+    } else if (action === "toggle_translate") {
+      void shell.toggleTranslate();
+    } else if (action === "open_spotlight") {
+      void shell.toggleSpotlight();
     } else if (action.startsWith("tab_")) {
       const num = Number(action.slice(4));
       if (Number.isInteger(num) && num >= 1) {
@@ -470,7 +442,6 @@
 
   function handleWindowKeydown(e: KeyboardEvent) {
     if (e.metaKey) return;
-    // Ignore auto-repeat for tab/nav actions to prevent accidental tab storms; allow Ctrl+Tab cycling.
     if (e.repeat && e.code !== "Tab") return;
 
     if (!e.ctrlKey && !e.altKey && !e.shiftKey && e.code === "F5") {
@@ -490,7 +461,6 @@
     }
     if (!e.ctrlKey || e.altKey) return;
 
-    // Match physical key `e.code` so shortcuts work on Thai and other non-Latin keyboard layouts.
     if (e.code === "KeyT" && !e.shiftKey) {
       e.preventDefault();
       handleShortcut("new_tab");
@@ -518,14 +488,58 @@
     }
   }
 
+  function handleTopBarMouseEnter() {
+    if (topLeaveTimer !== null) {
+      clearTimeout(topLeaveTimer);
+      topLeaveTimer = null;
+    }
+    topBarHovered = true;
+  }
+
+  function handleTopBarMouseLeave() {
+    if (topLeaveTimer !== null) clearTimeout(topLeaveTimer);
+    topLeaveTimer = setTimeout(() => {
+      topLeaveTimer = null;
+      topBarHovered = false;
+      shell.browserTopPeekOpen = false;
+    }, 240);
+  }
+
   function handleWindowResize() {
     void syncBounds();
   }
+
+  $effect(() => {
+    // Re-sync ChildWebView2 bounds immediately whenever the push-down bar, side panels, fullscreen, or webpage state changes
+    const _w = showingWebpage;
+    const _v = topBarVisible;
+    const _r = showReader;
+    const _d = shell.downloadsOpen;
+    const _f = shell.browserHtmlFullscreen;
+    void _w;
+    void _v;
+    void _r;
+    void _d;
+    void _f;
+    requestAnimationFrame(() => {
+      if (!disposed) void syncBounds();
+    });
+  });
 
   onMount(async () => {
     disposed = false;
     window.addEventListener("resize", handleWindowResize);
     window.addEventListener("keydown", handleWindowKeydown);
+
+    shell.registerBrowserBridge({
+      openNewTab: handleOpenNewTab,
+      switchTab: handleSwitchTab,
+      closeTab: handleCloseTab,
+      hibernateTab: handleHibernateTab,
+      openUrl: handleNavigateOrOpen,
+      bookmarkCurrent: handleBookmarkCurrent,
+    });
+
     await runSafely(async () => {
       const offState = await onBrowserStateChanged((snap) => {
         if (!disposed) applySnapshot(snap);
@@ -538,7 +552,10 @@
 
       const offDownload = await onBrowserDownloadStarted((notice) => {
         if (disposed) return;
-        upsertDownloadToast(notice);
+        shell.upsertDownload(notice);
+        if (notice.state === "completed") {
+          shell.downloadsOpen = true;
+        }
         requestAnimationFrame(() => {
           if (!disposed) void syncBounds();
         });
@@ -569,6 +586,12 @@
         });
       }
 
+      if (shell.pendingBrowserTabSwitchId !== null) {
+        const targetTabId = shell.pendingBrowserTabSwitchId;
+        shell.pendingBrowserTabSwitchId = null;
+        await handleSwitchTab(targetTabId);
+      }
+
       if (shell.pendingBrowserUrl) {
         const url = shell.pendingBrowserUrl;
         shell.pendingBrowserUrl = null;
@@ -588,7 +611,9 @@
 
   onDestroy(() => {
     disposed = true;
-    resetPrivacyConfirm();
+    shell.registerBrowserBridge(null);
+    shell.browserTopPeekOpen = false;
+    if (topLeaveTimer !== null) clearTimeout(topLeaveTimer);
     window.removeEventListener("resize", handleWindowResize);
     window.removeEventListener("keydown", handleWindowKeydown);
     resizeObserver?.disconnect();
@@ -602,309 +627,509 @@
   });
 </script>
 
-<div class="browser-root">
-  <div class="tab-bar">
-    <div class="tabs">
-      {#each tabs as tab (tab.id)}
-        <div
-          class={["tab", tab.id === activeTabId && "active", tab.hibernated && "hibernated"]}
-          role="button"
-          tabindex="0"
-          onclick={() => handleSwitchTab(tab.id)}
-          onkeydown={(e) => e.key === "Enter" && handleSwitchTab(tab.id)}
-        >
-          <span class="tab-title">
-            {#if tab.is_playing_audio}[♪] {/if}{#if tab.hibernated && tab.url !== "about:blank"}[Z] {/if}{tab.is_loading ? "... " : ""}{tab.title || tab.url}
-          </span>
-          {#if tab.id !== activeTabId && !tab.hibernated}
-            <button
-              class="mini-btn"
-              title="Hibernate tab to free RAM"
-              onclick={(e) => handleHibernateTab(e, tab.id)}
-            >
-              z
-            </button>
-          {/if}
-          <button
-            class="mini-btn"
-            title="Close tab"
-            onclick={(e) => handleCloseTab(e, tab.id)}
-          >
-            x
-          </button>
-        </div>
-      {/each}
-    </div>
-    <button class="new-tab-btn" title="New tab" onclick={() => handleOpenNewTab()}>+</button>
-  </div>
-
-  <div class="nav-bar">
-    <button
-      title="Back"
-      disabled={!activeTab || activeTab.hibernated}
-      onclick={() => handleNavAction("back")}
-    >
-      &lt;
-    </button>
-    <button
-      title="Forward"
-      disabled={!activeTab || activeTab.hibernated}
-      onclick={() => handleNavAction("forward")}
-    >
-      &gt;
-    </button>
-    {#if activeTab?.is_loading}
-      <button title="Stop" onclick={() => handleNavAction("stop")}>X</button>
-    {:else}
-      <button
-        title="Reload"
-        disabled={!activeTab || activeTab.hibernated}
-        onclick={() => handleNavAction("reload")}
-      >
-        R
-      </button>
-    {/if}
-
-    <form class="omnibox-form" onsubmit={handleOmniboxSubmit}>
-      <input
-        class="omnibox"
-        bind:this={omniboxEl}
-        bind:value={omniboxValue}
-        placeholder="Enter URL or search query... (Ctrl+L)"
-        onfocus={() => (omniboxFocused = true)}
-        onblur={() => (omniboxFocused = false)}
+{#snippet studyFocusButton()}
+  <button
+    type="button"
+    class={["study-focus-btn", shell.settings.study_focus_enabled && "on"]}
+    title={shell.settings.study_focus_enabled
+      ? "Study Focus Mode is ON (click to disable)"
+      : "Study Focus Mode is OFF (click to enable)"}
+    aria-label="Toggle Study Focus Mode"
+    aria-pressed={shell.settings.study_focus_enabled}
+    onclick={toggleStudyFocus}
+  >
+    <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <path
+        d="M2.6 5.2C2.6 4.5 3.1 4 3.8 4H6.8C8.3 4 9.5 4.8 10 6C10.5 4.8 11.7 4 13.2 4H16.2C16.9 4 17.4 4.5 17.4 5.2V14.5C17.4 15.1 16.9 15.6 16.2 15.6H12.9C11.6 15.6 10.6 16 10 16.8C9.4 16 8.4 15.6 7.1 15.6H3.8C3.1 15.6 2.6 15.1 2.6 14.5V5.2Z"
+        stroke="currentColor"
+        stroke-width="1.65"
+        stroke-linejoin="round"
       />
-    </form>
+      <path d="M10 6V16.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+    </svg>
+  </button>
+{/snippet}
 
-    <button title="Bookmark page" disabled={!canBookmarkActive} onclick={handleBookmarkCurrent}>*</button>
-    <button
-      title="Web Reader (outline_page / read_sec)"
-      disabled={!activeTab || activeTab.hibernated}
-      onclick={toggleReader}
+<div class="browser-root">
+  <!-- Matte Charcoal Push-Down Top Browser Bar (physically pushes ChildWebView2 down) -->
+  {#if topBarVisible}
+    <div
+      class="push-bar"
+      role="toolbar"
+      tabindex="-1"
+      aria-label="Browser navigation"
+      onmouseenter={handleTopBarMouseEnter}
+      onmouseleave={handleTopBarMouseLeave}
     >
-      {showReader ? "Read [x]" : "Read"}
-    </button>
-    <button title="Toggle history" onclick={toggleHistory}>
-      {showHistory ? "Hist [x]" : "Hist"}
-    </button>
-    <span class="blocked-pill" title="Requests blocked (Adblock + Phishing + Study Focus)">
-      Blk: {blockedCount}
-    </span>
+      <div class="nav-btns">
+        <button
+          type="button"
+          class="bar-ico"
+          title="Back (Alt+Left)"
+          aria-label="Back"
+          onclick={() => void handleNavAction("back")}
+        >
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
 
-    {#if shell.settings.study_focus_enabled}
-      <button
-        class="focus-badge"
-        title="Study Focus Mode is active (click to disable)"
-        onclick={toggleStudyFocus}
-      >
-        Focus ON
-      </button>
-    {/if}
-  </div>
+        <button
+          type="button"
+          class="bar-ico"
+          title="Forward (Alt+Right)"
+          aria-label="Forward"
+          onclick={() => void handleNavAction("forward")}
+        >
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+
+        {#if activeTab?.is_loading}
+          <button
+            type="button"
+            class="bar-ico"
+            title="Stop loading"
+            aria-label="Stop loading"
+            onclick={() => void handleNavAction("stop")}
+          >
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="bar-ico"
+            title="Reload (Ctrl+R)"
+            aria-label="Reload"
+            onclick={() => void handleNavAction("reload")}
+          >
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M12.6 7.8A4.8 4.8 0 1 1 11.4 4.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              <path d="M11.6 2.5V5.1H9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        {/if}
+      </div>
+
+      <form class="omni-shell" onsubmit={handleOmniboxSubmit}>
+        <div class="eng-icon-pill compact" title="Select search engine">
+          <SiteFavicon kind={selectedEngine} size={15} />
+          <svg class="eng-chev" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <select
+            class="eng-native-overlay"
+            aria-label="Search engine"
+            value={selectedEngine}
+            onchange={(e) => handleEngineChange(e.currentTarget.value)}
+          >
+            {#each SEARCH_ENGINES as eng (eng.id)}
+              <option value={eng.id}>{eng.label}</option>
+            {/each}
+          </select>
+        </div>
+
+        <span class={["lock-ico", isSecureUrl && "secure"]} aria-hidden="true">
+          <svg viewBox="0 0 14 14" fill="none">
+            <rect x="3" y="6.2" width="8" height="5.6" rx="1.4" stroke="currentColor" stroke-width="1.3" />
+            <path d="M4.8 6.2V4.6A2.2 2.2 0 0 1 9.2 4.6V6.2" stroke="currentColor" stroke-width="1.3" />
+          </svg>
+        </span>
+
+        <input
+          class="omni-input"
+          bind:this={omniboxEl}
+          bind:value={omniboxValue}
+          placeholder="Search or enter URL... (Ctrl+L)"
+          spellcheck="false"
+          autocomplete="off"
+          onfocus={() => (omniboxFocused = true)}
+          onblur={() => (omniboxFocused = false)}
+        />
+
+        <button
+          type="button"
+          class={["bar-ico star-btn", isCurrentBookmarked && "starred"]}
+          title={isCurrentBookmarked ? "Remove bookmark" : "Bookmark this page"}
+          aria-label="Bookmark page"
+          disabled={!canBookmarkActive}
+          onclick={() => void handleBookmarkCurrent()}
+        >
+          <svg viewBox="0 0 16 16" fill={isCurrentBookmarked ? "currentColor" : "none"} aria-hidden="true">
+            <path
+              d="M8 2.4L9.7 5.9L13.6 6.4L10.8 9.1L11.5 13L8 11.1L4.5 13L5.2 9.1L2.4 6.4L6.3 5.9L8 2.4Z"
+              stroke="currentColor"
+              stroke-width="1.35"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+
+        {@render studyFocusButton()}
+      </form>
+
+      <div class="right-tools">
+        <button
+          type="button"
+          class={["tool-pill", showReader && "active"]}
+          title={aiAgentEnabled ? "Live Web Reader & AI Summary" : "Live Web Reader"}
+          onclick={() => void toggleReader()}
+        >
+          Reader
+        </button>
+
+        <button
+          type="button"
+          class={["tool-pill", shell.downloadsOpen && "active"]}
+          title="Downloads"
+          onclick={toggleDownloadsPanel}
+        >
+          Downloads{#if shell.downloads.length > 0} ({inProgressDownloads > 0 ? `${inProgressDownloads}↓` : shell.downloads.length}){/if}
+        </button>
+      </div>
+    </div>
+  {/if}
 
   {#if localError}
     <div class="err-line">
       <span>{localError}</span>
-      <button class="ghost" onclick={() => (localError = null)}>x</button>
+      <button type="button" class="err-x" onclick={() => (localError = null)}>×</button>
     </div>
   {/if}
 
   <div class="browser-body">
     <div class="webview-host" bind:this={hostEl}>
-      {#if tabs.length === 0}
-        <div class="empty-state">
-          <p>No active tab (0 WebView2 instances in RAM).</p>
-          <p class="muted">Type a URL or search query above, or press Ctrl+T / click +.</p>
-          <button class="primary" onclick={() => handleOpenNewTab("")}>New Blank Tab</button>
-        </div>
-      {:else if activeTab?.url === "about:blank"}
-        <div class="empty-state">
-          <p><strong>New Tab</strong> (local blank — 0 WebView2 instances in RAM)</p>
-          <p class="muted">Type a URL or search query above and press Enter.</p>
-          {#if shell.bookmarks.length > 0}
-            <div class="quick-bookmarks">
-              {#each shell.bookmarks.slice(0, 8) as bm (bm.id)}
-                <button onclick={() => openHistoryUrl(bm.url)}>{bm.title}</button>
-              {/each}
+      {#if !showingWebpage}
+        <div
+          class="browser-home"
+          style={`background-image: url(${shell.backgroundUrl})`}
+        >
+          <div class="home-scrim" aria-hidden="true"></div>
+
+          <form class="home-search-bar" onsubmit={handleOmniboxSubmit}>
+            <div class="eng-icon-pill" title="Select search engine">
+              <SiteFavicon kind={selectedEngine} size={17} />
+              <svg class="eng-chev" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <select
+                class="eng-native-overlay"
+                aria-label="Search engine"
+                value={selectedEngine}
+                onchange={(e) => handleEngineChange(e.currentTarget.value)}
+              >
+                {#each SEARCH_ENGINES as eng (eng.id)}
+                  <option value={eng.id}>{eng.label}</option>
+                {/each}
+              </select>
+            </div>
+
+            <input
+              class="home-input"
+              bind:this={homeInputEl}
+              bind:value={omniboxValue}
+              placeholder="Search or enter URL"
+              aria-label="Search or enter URL"
+              spellcheck="false"
+              autocomplete="off"
+              onfocus={() => (omniboxFocused = true)}
+              onblur={() => (omniboxFocused = false)}
+            />
+
+            {@render studyFocusButton()}
+
+            <button
+              type="submit"
+              class="home-go"
+              aria-label="Search"
+              title="Search"
+            >
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <circle cx="9.2" cy="9.2" r="5.6" stroke="currentColor" stroke-width="1.9" />
+                <path d="M13.6 13.6L17.2 17.2" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              </svg>
+            </button>
+          </form>
+
+          <!-- Compact Floating Downloaded Card on Browser Home (zero Z-order conflict when ChildWebView2 is hidden) -->
+          {#if shell.downloads.length > 0}
+            {#if shell.downloadsOpen}
+              <aside class="home-dl-card" aria-label="Downloaded files">
+                <div class="home-dl-head">
+                  <span class="home-dl-pill">Downloaded</span>
+                  <button
+                    type="button"
+                    class="panel-x"
+                    title="Hide Downloads"
+                    onclick={() => (shell.downloadsOpen = false)}
+                  >
+                    ×
+                  </button>
+                </div>
+                <div class="home-dl-list">
+                  {#each shell.downloads.slice(0, 6) as dl (dl.id)}
+                    <div class="home-dl-row">
+                      <div class="home-dl-top">
+                        <span class="home-dl-name" title={dl.file_path}>{dl.file_name}</span>
+                        {#if dl.state === "completed" && dl.is_pdf}
+                          <button
+                            type="button"
+                            class="send-note-pill"
+                            onclick={() => void openDownloadedPdfInNote(dl)}
+                          >
+                            Send To Note
+                            <span class="pdf-dot" aria-hidden="true"></span>
+                          </button>
+                        {/if}
+                        <button
+                          type="button"
+                          class="home-dl-ico"
+                          title="Show in Folder"
+                          aria-label={`Reveal ${dl.file_name} in folder`}
+                          disabled={dl.state !== "completed"}
+                          onclick={() => void revealFileInFolder(dl.file_path)}
+                        >
+                          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                            <path d="M8 2.8V10.4M8 10.4L5.2 7.6M8 10.4L10.8 7.6M3 13H13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                          </svg>
+                        </button>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              </aside>
+            {:else}
+              <button
+                type="button"
+                class="home-dl-chip"
+                onclick={() => (shell.downloadsOpen = true)}
+              >
+                Downloaded ({shell.downloads.length})
+              </button>
+            {/if}
+          {/if}
+
+          {#if activeTab?.hibernated && activeTab.url !== "about:blank"}
+            <div class="hibernate-card">
+              <div class="hib-title">Tab Hibernated</div>
+              <div class="hib-url">{activeTab.url}</div>
+              <button
+                type="button"
+                class="hib-resume"
+                onclick={() => void handleSwitchTab(activeTab.id)}
+              >
+                Resume Tab
+              </button>
             </div>
           {/if}
-        </div>
-      {:else if activeTab?.hibernated}
-        <div class="empty-state">
-          <p>Tab hibernated (URL kept, 0 WebView2 rendering in RAM).</p>
-          <p class="muted">{activeTab.url}</p>
-          <button class="primary" onclick={() => handleSwitchTab(activeTab.id)}>
-            Resume Tab
-          </button>
         </div>
       {/if}
     </div>
 
-    {#if showReader}
-      <aside class="reader-panel">
-        <div class="history-header">
+    {#if showReader && !shell.browserHtmlFullscreen}
+      <aside class="side-panel" aria-label="Web Reader">
+        <div class="panel-head">
           <strong>Web Reader</strong>
-          <div class="reader-head-actions">
-            <button onclick={scanActivePage} disabled={readerLoading || !activeTab}>
+          <div class="panel-actions">
+            <button
+              type="button"
+              class="mini-pill"
+              disabled={readerLoading || !activeTab}
+              onclick={() => void scanActivePage()}
+            >
               {readerLoading ? "..." : "Scan"}
             </button>
-            <button class="ghost" onclick={toggleReader}>x</button>
+            <button type="button" class="panel-x" onclick={() => void toggleReader()}>×</button>
           </div>
         </div>
 
-        {#if readerNotice}
-          <p class="muted">{readerNotice}</p>
-        {/if}
-
-        {#if readerLoading}
-          <p class="muted">Extracting live DOM...</p>
-        {:else if readerSection}
-          <div class="reader-controls">
-            <button onclick={() => { readerSection = null; aiSummary = null; }}>&lt;- Outline</button>
-            <button onclick={copyReaderSection}>Copy</button>
-            <button
-              disabled={aiSummarizing}
-              onclick={() => summarizeWithAi(readerSection!.id)}
-              title="Summarize this section with AI"
-            >
-              {aiSummarizing ? "AI..." : "Summarize AI"}
-            </button>
-            <button class="primary" onclick={sendReaderSectionToWork}>Send to Work</button>
-          </div>
-          {#if aiSummary}
-            <div class="ai-summary-card">
-              <div class="ai-summary-head">
-                <strong>AI Summary ({aiSummary.provider} · {aiSummary.model})</strong>
-                <div class="ai-summary-actions">
-                  <button onclick={copyAiSummary}>Copy</button>
-                  <button class="primary" onclick={sendAiSummaryToWork}>To Work</button>
-                  <button class="ghost" onclick={() => (aiSummary = null)}>x</button>
-                </div>
-              </div>
-              <div class="ai-summary-body">{aiSummary.summary}</div>
-            </div>
+        <div class="panel-scroll">
+          {#if readerNotice}
+            <p class="panel-muted">{readerNotice}</p>
           {/if}
-          <h3 class="sec-heading">{readerSection.heading}</h3>
-          <div class="sec-body">{readerSection.body || "(No body text in this section)"}</div>
-        {:else if readerOutline}
-          <div class="reader-meta">
-            <strong>{readerOutline.title}</strong>
-            <div class="reader-meta-row">
-              <small>{readerOutline.sections.length} sections</small>
-              {#if readerOutline.sections.length > 0}
+
+          {#if readerLoading}
+            <p class="panel-muted">Extracting page outline...</p>
+          {:else if readerSection}
+            <div class="reader-btns">
+              <button
+                type="button"
+                class="mini-pill"
+                onclick={() => {
+                  readerSection = null;
+                  aiSummary = null;
+                }}
+              >
+                ← Outline
+              </button>
+              <button type="button" class="mini-pill" onclick={() => void copyReaderSection()}>
+                Copy
+              </button>
+              {#if aiAgentEnabled}
                 <button
-                  class="primary"
+                  type="button"
+                  class="mini-pill"
                   disabled={aiSummarizing}
-                  onclick={() => summarizeWithAi(null)}
+                  onclick={() => void summarizeWithAi(readerSection!.id)}
                 >
-                  {aiSummarizing ? "Summarizing..." : "Summarize Page with AI"}
+                  {aiSummarizing ? "AI..." : "AI Summary"}
                 </button>
               {/if}
+              <button
+                type="button"
+                class="mini-pill primary"
+                onclick={() => void sendReaderSectionToWork()}
+              >
+                To Work
+              </button>
             </div>
-          </div>
-          {#if aiSummary}
-            <div class="ai-summary-card">
-              <div class="ai-summary-head">
-                <strong>AI Summary ({aiSummary.provider} · {aiSummary.model})</strong>
-                <div class="ai-summary-actions">
-                  <button onclick={copyAiSummary}>Copy</button>
-                  <button class="primary" onclick={sendAiSummaryToWork}>To Work</button>
-                  <button class="ghost" onclick={() => (aiSummary = null)}>x</button>
-                </div>
-              </div>
-              <div class="ai-summary-body">{aiSummary.summary}</div>
-            </div>
-          {/if}
-          {#if readerOutline.sections.length === 0}
-            <p class="muted">No readable sections found on this page.</p>
-          {:else}
-            <ul class="outline-list">
-              {#each readerOutline.sections as sec (sec.id)}
-                <li>
-                  <button
-                    class="outline-item ghost"
-                    style={`padding-left: ${6 + Math.min(sec.level, 4) * 10}px`}
-                    onclick={() => openReaderSection(sec.id)}
-                  >
-                    <span>{sec.heading}</span>
-                    <small>{sec.char_count} chars — {sec.preview}</small>
-                  </button>
-                </li>
-              {/each}
-            </ul>
-          {/if}
-        {:else}
-          <p class="muted">Click Scan to outline the active page.</p>
-        {/if}
-      </aside>
-    {/if}
 
-    {#if showHistory}
-      <aside class="history-panel">
-        <div class="history-header">
-          <strong>History &amp; Data</strong>
-          <button class="ghost" onclick={toggleHistory}>x</button>
+            {#if aiAgentEnabled && aiSummary}
+              <div class="ai-card">
+                <div class="ai-card-head">
+                  <span>{aiSummary.provider} · {aiSummary.model}</span>
+                  <div class="panel-actions">
+                    <button type="button" class="mini-pill" onclick={() => void copyAiSummary()}>
+                      Copy
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-pill primary"
+                      onclick={() => void sendAiSummaryToWork()}
+                    >
+                      To Work
+                    </button>
+                  </div>
+                </div>
+                <div class="ai-card-body">{aiSummary.summary}</div>
+              </div>
+            {/if}
+
+            <h3 class="sec-title">{readerSection.heading}</h3>
+            <div class="sec-body">{readerSection.body || "(No body text in this section)"}</div>
+          {:else if readerOutline}
+            <div class="outline-head">
+              <strong>{readerOutline.title}</strong>
+              <div class="outline-sub">
+                <span>{readerOutline.sections.length} sections</span>
+                {#if aiAgentEnabled && readerOutline.sections.length > 0}
+                  <button
+                    type="button"
+                    class="mini-pill primary"
+                    disabled={aiSummarizing}
+                    onclick={() => void summarizeWithAi(null)}
+                  >
+                    {aiSummarizing ? "Summarizing..." : "Summarize Page"}
+                  </button>
+                {/if}
+              </div>
+            </div>
+
+            {#if aiAgentEnabled && aiSummary}
+              <div class="ai-card">
+                <div class="ai-card-head">
+                  <span>{aiSummary.provider} · {aiSummary.model}</span>
+                  <div class="panel-actions">
+                    <button type="button" class="mini-pill" onclick={() => void copyAiSummary()}>
+                      Copy
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-pill primary"
+                      onclick={() => void sendAiSummaryToWork()}
+                    >
+                      To Work
+                    </button>
+                  </div>
+                </div>
+                <div class="ai-card-body">{aiSummary.summary}</div>
+              </div>
+            {/if}
+
+            {#if readerOutline.sections.length === 0}
+              <p class="panel-muted">No readable sections found on this page.</p>
+            {:else}
+              <div class="outline-list">
+                {#each readerOutline.sections as sec (sec.id)}
+                  <button
+                    type="button"
+                    class="outline-row"
+                    onclick={() => void openReaderSection(sec.id)}
+                  >
+                    <span class="outline-title">{sec.heading}</span>
+                    {#if sec.preview}
+                      <span class="outline-prev">{sec.preview}</span>
+                    {/if}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          {:else}
+            <p class="panel-muted">Click Scan to extract headings &amp; paragraphs.</p>
+          {/if}
         </div>
-        <div class="privacy-actions">
-          <button
-            class={[confirmClearHistory && "primary"]}
-            onclick={handleClearHistory}
-          >
-            {confirmClearHistory ? "Sure?" : "Clear History"}
-          </button>
-          <button
-            class={[confirmClearCookies && "primary"]}
-            onclick={handleClearCookies}
-          >
-            {confirmClearCookies ? "Sure?" : "Clear Cookies"}
-          </button>
+      </aside>
+    {:else if showingWebpage && shell.downloadsOpen && !shell.browserHtmlFullscreen}
+      <aside class="side-panel" aria-label="Downloads">
+        <div class="panel-head">
+          <strong>Downloaded</strong>
+          <button type="button" class="panel-x" onclick={toggleDownloadsPanel}>×</button>
         </div>
-        {#if privacyNotice}
-          <p class="muted">{privacyNotice}</p>
-        {/if}
-        {#if historyItems.length === 0}
-          <p class="muted">No history yet.</p>
-        {:else}
-          <ul>
-            {#each historyItems as item (item.id)}
-              <li>
-                <button class="hist-item ghost" onclick={() => openHistoryUrl(item.url)}>
-                  <span>{item.title}</span>
-                  <small>{item.url}</small>
-                </button>
-              </li>
+
+        <div class="panel-scroll">
+          {#if shell.downloads.length === 0}
+            <p class="panel-muted">No downloads in this session.</p>
+          {:else}
+            {#each shell.downloads as dl (dl.id)}
+              <div class="dl-card">
+                <div class="dl-top">
+                  <span class="dl-name" title={dl.file_path}>{dl.file_name}</span>
+                  <button
+                    type="button"
+                    class="panel-x"
+                    title="Dismiss"
+                    onclick={() => shell.dismissDownload(dl.id)}
+                  >
+                    ×
+                  </button>
+                </div>
+                <div class="dl-state">
+                  {dl.state === "completed"
+                    ? "Completed"
+                    : dl.state === "interrupted"
+                      ? "Interrupted"
+                      : "Downloading..."}
+                </div>
+                {#if dl.state === "completed"}
+                  <div class="dl-actions">
+                    {#if dl.is_pdf}
+                      <button
+                        type="button"
+                        class="mini-pill primary"
+                        onclick={() => void openDownloadedPdfInNote(dl)}
+                      >
+                        Send To Note
+                      </button>
+                    {/if}
+                    <button
+                      type="button"
+                      class="mini-pill"
+                      onclick={() => void revealFileInFolder(dl.file_path)}
+                    >
+                      Show in Folder
+                    </button>
+                  </div>
+                {/if}
+              </div>
             {/each}
-          </ul>
-        {/if}
+          {/if}
+        </div>
       </aside>
     {/if}
   </div>
-
-  {#if downloadToasts.length > 0}
-    <div class="download-stack">
-      {#each downloadToasts as toast (toast.id)}
-        <div class="download-toast">
-          <span class="download-name" title={toast.file_path}>
-            {#if toast.state === "completed"}
-              Downloaded: {toast.file_name}
-            {:else if toast.state === "interrupted"}
-              Download failed: {toast.file_name}
-            {:else}
-              Downloading: {toast.file_name}...
-            {/if}
-          </span>
-          <div class="download-actions">
-            {#if toast.is_pdf && toast.state === "completed"}
-              <button class="primary" onclick={() => openDownloadedPdfInNote(toast)}>
-                Open in Note
-              </button>
-            {/if}
-            <button onclick={() => dismissDownloadToast(toast.id)}>x</button>
-          </div>
-        </div>
-      {/each}
-    </div>
-  {/if}
 </div>
 
 <style>
@@ -913,185 +1138,238 @@
     flex-direction: column;
     width: 100%;
     height: 100%;
+    background: #141519;
+    overflow: hidden;
   }
 
-  .tab-bar {
-    height: 34px;
-    padding: 0 8px;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg);
+  .push-bar {
+    height: 46px;
+    padding: 0 10px;
+    background: #1e1f24;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     flex-shrink: 0;
   }
 
-  .tabs {
+  .nav-btns,
+  .right-tools {
     display: flex;
     align-items: center;
     gap: 4px;
-    overflow-x: auto;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .tab {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    max-width: 220px;
-    height: 26px;
-    padding: 0 6px 0 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--bg-elevated);
-    color: var(--text-muted);
-    cursor: pointer;
     flex-shrink: 0;
   }
 
-  .tab.active {
-    background: var(--text);
-    color: var(--bg);
-    border-color: var(--text);
-  }
-
-  .tab.hibernated {
-    border-style: dashed;
-  }
-
-  .tab-title {
-    font-size: 12px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .mini-btn {
-    padding: 0 4px;
-    height: 18px;
-    line-height: 1;
-    font-size: 11px;
-    font-family: var(--font-mono);
+  .bar-ico {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border-radius: 7px;
+    border: 1px solid transparent;
     background: transparent;
-    border-color: transparent;
-    color: inherit;
-  }
-
-  .mini-btn:hover {
-    border-color: currentColor;
-    background: transparent;
-  }
-
-  .new-tab-btn {
-    padding: 2px 8px;
-    height: 26px;
-    font-family: var(--font-mono);
-  }
-
-  .nav-bar {
-    height: 40px;
-    padding: 0 8px;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-elevated);
-    display: flex;
+    color: #d4d4d8;
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
+    justify-content: center;
   }
 
-  .nav-bar button {
-    padding: 4px 8px;
-    font-family: var(--font-mono);
-    font-size: 12px;
+  .bar-ico svg {
+    width: 15px;
+    height: 15px;
   }
 
-  .nav-bar button:disabled {
-    opacity: 0.4;
+  .bar-ico:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.1);
+    color: #ffffff;
+  }
+
+  .bar-ico:disabled {
+    opacity: 0.35;
     cursor: not-allowed;
   }
 
-  .omnibox-form {
+  .star-btn.starred {
+    color: #f4f4f6;
+  }
+
+  .omni-shell {
     flex: 1;
-    display: flex;
     min-width: 0;
-  }
-
-  .omnibox {
-    width: 100%;
-    padding: 4px 8px;
-    font-size: 13px;
-  }
-
-  .focus-badge {
-    background: var(--text);
-    color: var(--bg);
-    border-color: var(--text);
-    font-weight: 700;
-  }
-
-  .blocked-pill {
-    font-size: 11px;
-    font-family: var(--font-mono);
-    color: var(--text-muted);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 3px 6px;
-    white-space: nowrap;
-  }
-
-  .download-stack {
-    display: flex;
-    flex-direction: column;
-    flex-shrink: 0;
-  }
-
-  .download-toast {
-    height: 36px;
-    padding: 0 10px;
-    border-top: 1px solid var(--border-strong);
-    background: var(--bg-elevated);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-shrink: 0;
-  }
-
-  .download-name {
-    font-size: 12px;
-    font-family: var(--font-mono);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .download-actions {
+    height: 34px;
+    padding: 0 4px 0 4px;
+    border-radius: 9px;
+    background: #27282e;
+    border: 1px solid rgba(255, 255, 255, 0.12);
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+
+  .omni-shell:focus-within {
+    border-color: rgba(255, 255, 255, 0.32);
+  }
+
+  .eng-icon-pill {
+    position: relative;
+    height: 32px;
+    padding: 0 7px 0 9px;
+    border-radius: 8px;
+    background: #27282e;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #e4e4e7;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     flex-shrink: 0;
   }
 
-  .download-actions button {
-    padding: 3px 8px;
+  .eng-icon-pill.compact {
+    height: 26px;
+    padding: 0 6px 0 7px;
+    border-radius: 6px;
+    background: #1e1f24;
+  }
+
+  .eng-icon-pill:hover {
+    background: #333640;
+    border-color: rgba(255, 255, 255, 0.26);
+  }
+
+  .eng-chev {
+    width: 11px;
+    height: 11px;
+    opacity: 0.82;
+  }
+
+  .eng-native-overlay {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .eng-native-overlay option {
+    background: #1e1f24;
+    color: #f4f4f6;
+  }
+
+  .lock-ico {
+    width: 14px;
+    height: 14px;
+    color: #71717a;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .lock-ico.secure {
+    color: #22c55e;
+  }
+
+  .omni-input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    padding: 0 4px;
+    border: none;
+    background: transparent;
+    color: #f4f4f6;
+    font-size: 13px;
+  }
+
+  .omni-input:focus {
+    outline: none;
+    border-color: transparent;
+  }
+
+  /* Study Focus Mode Status Button: white outline book on #1f9d55 green when ON */
+  .study-focus-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: #30323a;
+    color: #a1a1aa;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .study-focus-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .study-focus-btn:hover {
+    background: #3b3e47;
+    color: #ffffff;
+  }
+
+  .study-focus-btn.on {
+    background: #1f9d55;
+    border-color: #22c55e;
+    color: #ffffff;
+  }
+
+  .study-focus-btn.on:hover {
+    background: #1a8748;
+    border-color: #4ade80;
+  }
+
+  .tool-pill {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: #27282e;
+    color: #e4e4e7;
     font-size: 12px;
+    font-weight: 500;
+  }
+
+  .tool-pill:hover {
+    background: #32343d;
+    border-color: rgba(255, 255, 255, 0.24);
+  }
+
+  .tool-pill.active {
+    background: #ffffff;
+    border-color: #ffffff;
+    color: #16171b;
   }
 
   .err-line {
-    padding: 4px 10px;
-    background: var(--text);
-    color: var(--bg);
-    font-size: 12px;
     display: flex;
-    justify-content: space-between;
     align-items: center;
+    justify-content: space-between;
+    padding: 4px 12px;
+    background: #2b2326;
+    border-bottom: 1px solid rgba(248, 113, 113, 0.35);
+    color: #fca5a5;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+
+  .err-x {
+    border: none;
+    background: transparent;
+    color: #fca5a5;
+    padding: 0 4px;
   }
 
   .browser-body {
     flex: 1;
     min-height: 0;
     display: flex;
+    overflow: hidden;
   }
 
   .webview-host {
@@ -1099,220 +1377,475 @@
     min-width: 0;
     height: 100%;
     position: relative;
-    background: var(--bg);
+    background: #0d0e11;
   }
 
-  .empty-state {
-    padding: 32px 24px;
+  /* Clean Mountain Browser Home */
+  .browser-home {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    background-size: cover;
+    background-position: center 44%;
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
+    align-items: center;
+    padding-top: 28px;
+    overflow: hidden;
+  }
+
+  .home-scrim {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      180deg,
+      rgba(15, 23, 42, 0.22) 0%,
+      rgba(15, 23, 42, 0.08) 45%,
+      rgba(15, 23, 42, 0.26) 100%
+    );
+    pointer-events: none;
+  }
+
+  .home-search-bar {
+    position: relative;
+    z-index: 3;
+    width: min(560px, calc(100% - 48px));
+    height: 48px;
+    padding: 0 7px 0 8px;
+    border-radius: 13px;
+    background: rgba(24, 25, 30, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    backdrop-filter: blur(16px);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    display: flex;
+    align-items: center;
     gap: 8px;
   }
 
-  .empty-state p {
-    margin: 0;
-  }
-
-  .quick-bookmarks {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 8px;
-  }
-
-  .quick-bookmarks button {
+  .home-dl-chip {
+    position: absolute;
+    top: 18px;
+    right: 18px;
+    z-index: 4;
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: rgba(24, 25, 30, 0.8);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    backdrop-filter: blur(14px);
+    color: #f4f4f6;
     font-size: 12px;
-    padding: 4px 8px;
+    font-weight: 500;
   }
 
-  .muted {
-    color: var(--text-muted);
-    font-size: 13px;
-  }
-
-  .history-panel,
-  .reader-panel {
-    width: 300px;
-    border-left: 1px solid var(--border);
-    background: var(--bg-elevated);
+  .home-dl-card {
+    position: absolute;
+    top: 18px;
+    right: 18px;
+    z-index: 4;
+    width: 280px;
+    padding: 10px 12px;
+    border-radius: 14px;
+    background: rgba(24, 25, 30, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    backdrop-filter: blur(18px);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36);
     display: flex;
     flex-direction: column;
-    padding: 10px;
-    overflow-y: auto;
+    gap: 8px;
+  }
+
+  .home-dl-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .home-dl-pill {
+    padding: 3px 12px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    font-size: 12px;
+    font-weight: 600;
+    color: #ffffff;
+  }
+
+  .home-dl-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .home-dl-row {
+    padding: 7px 9px;
+    border-radius: 10px;
+    background: rgba(39, 40, 46, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  .home-dl-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .home-dl-name {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+    color: #f4f4f6;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .send-note-pill {
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: #2f313a;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     flex-shrink: 0;
   }
 
-  .reader-panel {
-    width: 340px;
+  .send-note-pill:hover {
+    background: #ffffff;
+    color: #16171b;
   }
 
-  .reader-head-actions,
-  .reader-controls {
-    display: flex;
-    gap: 6px;
-    align-items: center;
+  .pdf-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #ef4444;
   }
 
-  .reader-controls {
-    margin-bottom: 10px;
-  }
-
-  .reader-controls button,
-  .reader-head-actions button {
-    font-size: 12px;
-    padding: 3px 8px;
-  }
-
-  .reader-meta {
-    display: flex;
-    flex-direction: column;
-    margin-bottom: 8px;
-    padding-bottom: 6px;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .reader-meta small {
-    color: var(--text-muted);
-    font-size: 11px;
-  }
-
-  .outline-list {
-    list-style: none;
-    margin: 0;
+  .home-dl-ico {
+    width: 24px;
+    height: 24px;
     padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #d4d4d8;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
   }
 
-  .outline-item {
-    width: 100%;
-    text-align: left;
-    display: flex;
-    flex-direction: column;
-    padding: 5px 6px;
+  .home-dl-ico svg {
+    width: 14px;
+    height: 14px;
   }
 
-  .outline-item span,
-  .outline-item small {
+  .home-dl-ico:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+  }
+
+  .home-input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    border: none;
+    background: transparent;
+    color: #ffffff;
+    font-size: 15px;
+    padding: 0 6px;
+  }
+
+  .home-input::placeholder {
+    color: rgba(255, 255, 255, 0.72);
+  }
+
+  .home-input:focus {
+    outline: none;
+    border-color: transparent;
+  }
+
+  .home-go {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border-radius: 9px;
+    border: none;
+    background: #ffffff;
+    color: #16171b;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .home-go svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .home-go:hover {
+    background: #e4e4e7;
+    border-color: transparent;
+  }
+
+  .hibernate-card {
+    position: relative;
+    z-index: 3;
+    margin-top: 84px;
+    max-width: 440px;
+    padding: 18px 22px;
+    border-radius: 12px;
+    background: rgba(26, 27, 32, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(16px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    text-align: center;
+  }
+
+  .hib-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: #ffffff;
+  }
+
+  .hib-url {
+    font-size: 12px;
+    color: #a1a1aa;
+    word-break: break-all;
+  }
+
+  .hib-resume {
+    margin-top: 4px;
+    padding: 7px 16px;
+    border-radius: 8px;
+    background: #ffffff;
+    border-color: #ffffff;
+    color: #16171b;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  /* Side-docked Reader / Downloads Panel (never overlapped by ChildWebView2) */
+  .side-panel {
+    width: 336px;
+    height: 100%;
+    background: #1e1f24;
+    border-left: 1px solid rgba(255, 255, 255, 0.1);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
-  .outline-item small {
-    color: var(--text-muted);
-    font-size: 11px;
+  .panel-head {
+    padding: 10px 12px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    color: #ffffff;
+    flex-shrink: 0;
   }
 
-  .sec-heading {
-    margin: 0 0 8px 0;
+  .panel-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .panel-x {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #a1a1aa;
     font-size: 15px;
   }
 
-  .sec-body {
-    white-space: pre-wrap;
-    font-size: 13px;
-    line-height: 1.55;
-    user-select: text;
+  .panel-x:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
   }
 
-  .history-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 8px;
-  }
-
-  .privacy-actions {
-    display: flex;
-    gap: 6px;
-    margin-bottom: 8px;
-  }
-
-  .privacy-actions button {
+  .panel-scroll {
     flex: 1;
-    font-size: 12px;
-    padding: 4px 6px;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
 
-  .history-panel ul {
-    list-style: none;
+  .panel-muted {
     margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
+    font-size: 12px;
+    color: #9ca3af;
   }
 
-  .hist-item {
+  .mini-pill {
+    padding: 4px 9px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: #27282e;
+    color: #e4e4e7;
+    font-size: 11.5px;
+  }
+
+  .mini-pill:hover:not(:disabled) {
+    background: #33353e;
+  }
+
+  .mini-pill.primary {
+    background: #ffffff;
+    border-color: #ffffff;
+    color: #16171b;
+    font-weight: 600;
+  }
+
+  .reader-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .outline-head {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 13px;
+  }
+
+  .outline-sub {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: #9ca3af;
+  }
+
+  .outline-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .outline-row {
     width: 100%;
-    text-align: left;
+    padding: 8px 9px;
+    border-radius: 8px;
+    background: #25262c;
+    border: 1px solid rgba(255, 255, 255, 0.08);
     display: flex;
     flex-direction: column;
-    padding: 5px 6px;
+    gap: 3px;
+    text-align: left;
   }
 
-  .hist-item span,
-  .hist-item small {
+  .outline-row:hover {
+    background: #2f3139;
+    border-color: rgba(255, 255, 255, 0.18);
+  }
+
+  .outline-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: #f4f4f6;
+  }
+
+  .outline-prev {
+    font-size: 11px;
+    color: #9ca3af;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .sec-title {
+    margin: 0;
+    font-size: 15px;
+    color: #ffffff;
+  }
+
+  .sec-body {
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: #d4d4d8;
+    white-space: pre-wrap;
+  }
+
+  .ai-card {
+    padding: 9px 10px;
+    border-radius: 8px;
+    background: #25262c;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .ai-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+    color: #a1a1aa;
+  }
+
+  .ai-card-body {
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: #f4f4f6;
+    white-space: pre-wrap;
+  }
+
+  .dl-card {
+    padding: 9px 10px;
+    border-radius: 8px;
+    background: #25262c;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .dl-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .dl-name {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: #f4f4f6;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .hist-item small {
-    color: var(--text-muted);
+  .dl-state {
     font-size: 11px;
+    color: #9ca3af;
   }
 
-  .reader-meta-row {
+  .dl-actions {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin-top: 4px;
-  }
-
-  .reader-meta-row button {
-    font-size: 11px;
-    padding: 3px 7px;
-  }
-
-  .ai-summary-card {
-    margin: 8px 0 10px;
-    padding: 8px;
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius);
-    background: var(--bg);
-    display: flex;
-    flex-direction: column;
     gap: 6px;
-  }
-
-  .ai-summary-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    font-size: 11px;
-    font-family: var(--font-mono);
-  }
-
-  .ai-summary-actions {
-    display: flex;
-    gap: 4px;
-  }
-
-  .ai-summary-actions button {
-    font-size: 10px;
-    padding: 2px 6px;
-  }
-
-  .ai-summary-body {
-    white-space: pre-wrap;
-    font-size: 12px;
-    line-height: 1.5;
-    user-select: text;
   }
 </style>

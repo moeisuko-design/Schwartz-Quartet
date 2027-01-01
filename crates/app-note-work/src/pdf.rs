@@ -7,7 +7,7 @@ use flate2::read::GzDecoder;
 use pdfium_render::prelude::*;
 use thiserror::Error;
 
-use crate::schema::{InkStroke, NoteDocument, PageBackground, PenKind};
+use crate::schema::{InkStroke, NoteDocument, PageBackground, PenKind, fountain_segment_widths};
 
 /// Maximum rendered PDF page PNGs held in memory per Note session to keep RAM compact.
 pub const MAX_CACHED_PDF_PAGES: usize = 5;
@@ -642,28 +642,40 @@ fn rasterize_stroke(
         return;
     }
 
-    for seg in stroke.points.windows(2) {
+    let fountain_widths = if stroke.pen == PenKind::Fountain {
+        Some(fountain_segment_widths(&stroke.points, stroke.width))
+    } else {
+        None
+    };
+
+    for (idx, seg) in stroke.points.windows(2).enumerate() {
         let ax = seg[0].x * scale_x;
         let ay = seg[0].y * scale_y;
         let bx = seg[1].x * scale_x;
         let by = seg[1].y * scale_y;
-        let radius = if stroke.pen == PenKind::Fountain {
-            let press = if seg[1].pressure > 0.0 { seg[1].pressure } else { 0.6 };
-            (base_radius * (0.45 + press * 1.1)).max(0.6)
+        let (r0, r1) = if let Some(ref fw) = fountain_widths {
+            let prev_w = if idx == 0 { stroke.width } else { fw[idx - 1] };
+            let cur_w = fw[idx];
+            (
+                (prev_w * 0.5 * scale_r).max(0.5),
+                (cur_w * 0.5 * scale_r).max(0.5),
+            )
         } else {
-            base_radius
+            (base_radius, base_radius)
         };
         let dist = (bx - ax).hypot(by - ay);
-        let steps = (dist / (radius * 0.45).max(0.75)).ceil().max(1.0) as u32;
+        let max_r = r0.max(r1);
+        let steps = (dist / (max_r * 0.45).max(0.75)).ceil().max(1.0) as u32;
         for i in 0..=steps {
             let t = i as f32 / steps as f32;
+            let rad = r0 + (r1 - r0) * t;
             draw_disc(
                 rgba,
                 width,
                 height,
                 ax + (bx - ax) * t,
                 ay + (by - ay) * t,
-                radius,
+                rad,
                 rgb,
                 alpha,
                 multiply,

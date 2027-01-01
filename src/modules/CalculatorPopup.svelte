@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
     calcClearHistory,
     calcClearVariables,
@@ -8,8 +9,11 @@
     calcGetState,
     calcSetAngleMode,
     calcSetExpression,
+    isTauriRuntime,
     onCalcStateChanged,
   } from "../lib/api";
+  import { matchesKeybind } from "../lib/keybinds";
+  import { shell } from "../lib/stores/shell.svelte";
   import type {
     AngleMode,
     CalcHistoryEntry,
@@ -27,6 +31,7 @@
   let copyNotice = $state(false);
   let drawer = $state<"none" | "history" | "vars">("none");
   let historyCursor = $state(-1);
+  let pinned = $state(true);
 
   let inputEl: HTMLInputElement | undefined;
   let unlistenState: (() => void) | null = null;
@@ -201,9 +206,6 @@
     if (e.key === "Enter") {
       e.preventDefault();
       void handleEvaluate();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      clearInput();
     } else if (e.key === "ArrowUp" && history.length > 0) {
       e.preventDefault();
       const nextIdx = Math.min(historyCursor + 1, history.length - 1);
@@ -219,6 +221,36 @@
     }
   }
 
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.repeat) return;
+    // Flush draft immediately when toggling calculator off via its configured shortcut
+    if (matchesKeybind(e, shell.settings.keybind_calculator || "Alt+C")) {
+      flushDraftNow();
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (drawer !== "none") {
+        drawer = "none";
+      } else if (expression.length > 0) {
+        clearInput();
+      } else {
+        void handleCloseCalc();
+      }
+    }
+  }
+
+  async function togglePin() {
+    pinned = !pinned;
+    if (isTauriRuntime()) {
+      try {
+        await getCurrentWindow().setAlwaysOnTop(pinned);
+      } catch {
+        // ignore if unsupported
+      }
+    }
+  }
+
   function handleBeforeUnload() {
     flushDraftNow();
   }
@@ -226,6 +258,7 @@
   onMount(async () => {
     disposed = false;
     window.addEventListener("beforeunload", handleBeforeUnload);
+    window.addEventListener("keydown", handleWindowKeydown);
     try {
       const snap = await calcGetState();
       if (disposed) return;
@@ -247,10 +280,26 @@
     });
   });
 
+  function handleTitleMouseDown(e: MouseEvent) {
+    if (e.button !== 0 || !isTauriRuntime()) return;
+    if ((e.target as HTMLElement | null)?.closest("button")) return;
+    void getCurrentWindow().startDragging();
+  }
+
+  async function handleCloseCalc() {
+    flushDraftNow();
+    if (isTauriRuntime()) {
+      await getCurrentWindow().close();
+    } else {
+      window.close();
+    }
+  }
+
   onDestroy(() => {
     flushDraftNow();
     disposed = true;
     window.removeEventListener("beforeunload", handleBeforeUnload);
+    window.removeEventListener("keydown", handleWindowKeydown);
     if (copyTimer !== null) clearTimeout(copyTimer);
     unlistenState?.();
     unlistenState = null;
@@ -258,6 +307,50 @@
 </script>
 
 <div class="calc-shell">
+  <!-- Draggable Matte Charcoal Header (matching TranslatePopup) -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <header class="calc-titlebar" onmousedown={handleTitleMouseDown}>
+    <div class="calc-title-group">
+      <svg class="calc-brand-ico" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <rect x="3.5" y="2.2" width="13" height="15.6" rx="2.2" stroke="currentColor" stroke-width="1.5" />
+        <rect x="5.8" y="4.8" width="8.4" height="3" rx="0.7" fill="currentColor" opacity="0.85" />
+        <circle cx="6.8" cy="11" r="0.95" fill="currentColor" />
+        <circle cx="10" cy="11" r="0.95" fill="currentColor" />
+        <circle cx="13.2" cy="11" r="0.95" fill="currentColor" />
+        <circle cx="6.8" cy="14.2" r="0.95" fill="currentColor" />
+        <circle cx="10" cy="14.2" r="0.95" fill="currentColor" />
+        <circle cx="13.2" cy="14.2" r="0.95" fill="currentColor" />
+      </svg>
+      <span class="calc-title">Calculator</span>
+      <span class="calc-kbd">{shell.settings.keybind_calculator || "Alt+C"}</span>
+    </div>
+
+    <div class="calc-head-actions">
+      <button
+        type="button"
+        class={["calc-ico-btn", pinned && "pinned"]}
+        title={pinned ? "Pinned always on top (click to unpin)" : "Pin always on top"}
+        aria-label="Toggle always on top"
+        aria-pressed={pinned}
+        onclick={() => void togglePin()}
+      >
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M5.5 2.6H10.5L9.8 6.8L12 8.6V9.8H8.5V13.4H7.5V9.8H4V8.6L6.2 6.8L5.5 2.6Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="calc-ico-btn close"
+        title={`Close Calculator (${shell.settings.keybind_calculator || "Alt+C"})`}
+        aria-label="Close Calculator"
+        onclick={() => void handleCloseCalc()}
+      >
+        ×
+      </button>
+    </div>
+  </header>
+
   <header class="calc-bar">
     <button
       class={["mode-btn", "primary"]}
@@ -450,11 +543,98 @@
     flex-direction: column;
     width: 100%;
     height: 100%;
-    padding: 8px;
+    padding: 0 10px 10px;
     gap: 8px;
-    background: var(--bg);
-    color: var(--text);
+    background: #16171b;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    color: #f4f4f6;
     user-select: none;
+  }
+
+  .calc-titlebar {
+    height: 36px;
+    margin: 0 -10px;
+    padding: 0 8px 0 12px;
+    background: #1b1c21;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .calc-title-group {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .calc-brand-ico {
+    width: 15px;
+    height: 15px;
+    color: #d4d4d8;
+    flex-shrink: 0;
+  }
+
+  .calc-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #f4f4f6;
+    letter-spacing: 0.01em;
+  }
+
+  .calc-kbd {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: #9ca3af;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 5px;
+    padding: 1px 5px;
+  }
+
+  .calc-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .calc-ico-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: #a1a1aa;
+    font-size: 15px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .calc-ico-btn svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .calc-ico-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
+  }
+
+  .calc-ico-btn.pinned {
+    color: #f4f4f6;
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.14);
+  }
+
+  .calc-ico-btn.close:hover {
+    background: #dc2626;
+    border-color: #dc2626;
+    color: #ffffff;
   }
 
   .calc-bar {
@@ -477,12 +657,23 @@
     font-size: 11px;
     font-family: var(--font-mono);
     font-weight: 600;
+    border-radius: 6px;
+    background: #1e1f24;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #d4d4d8;
   }
 
+  .mode-btn:hover,
+  .bar-btn:hover:not(:disabled) {
+    background: #27282f;
+    color: #ffffff;
+  }
+
+  .mode-btn.primary,
   .bar-btn.active {
-    background: var(--text);
-    color: var(--bg);
-    border-color: var(--text);
+    background: #f4f4f6;
+    color: #111215;
+    border-color: #f4f4f6;
   }
 
   .bar-btn:disabled {
@@ -491,10 +682,10 @@
   }
 
   .display {
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--bg-elevated);
-    padding: 8px 10px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
+    background: #121317;
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -508,8 +699,12 @@
     padding: 0;
     font-family: var(--font-mono);
     font-size: 15px;
-    color: var(--text);
+    color: #f4f4f6;
     user-select: text;
+  }
+
+  .expr-input::placeholder {
+    color: #6b7280;
   }
 
   .expr-input:focus {
@@ -528,7 +723,7 @@
   }
 
   .approx-tag {
-    color: var(--text-muted);
+    color: #9ca3af;
     font-size: 14px;
     flex-shrink: 0;
   }
@@ -536,7 +731,7 @@
   .result-val {
     font-size: 22px;
     font-weight: 700;
-    color: var(--text);
+    color: #ffffff;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -545,29 +740,30 @@
 
   .result-placeholder {
     font-size: 22px;
-    color: var(--text-muted);
+    color: #52525b;
   }
 
   .err-msg {
     font-size: 12px;
-    color: var(--bg);
-    background: var(--text);
-    padding: 2px 6px;
-    border-radius: var(--radius);
+    color: #fca5a5;
+    background: rgba(220, 38, 38, 0.16);
+    border: 1px solid rgba(248, 113, 113, 0.25);
+    padding: 2px 7px;
+    border-radius: 6px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .drawer {
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--bg-elevated);
-    padding: 6px 8px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
+    background: #1b1c21;
+    padding: 7px 9px;
     max-height: 150px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
     overflow: hidden;
     flex-shrink: 0;
   }
@@ -577,14 +773,14 @@
     align-items: center;
     justify-content: space-between;
     font-size: 11px;
-    color: var(--text-muted);
+    color: #9ca3af;
     font-family: var(--font-mono);
   }
 
   .drawer-empty {
     margin: 4px 0;
     font-size: 12px;
-    color: var(--text-muted);
+    color: #71717a;
   }
 
   .drawer-list {
@@ -611,20 +807,21 @@
     align-items: center;
     gap: 8px;
     padding: 4px 6px;
+    border-radius: 6px;
     font-family: var(--font-mono);
     font-size: 12px;
     text-align: left;
   }
 
   .hist-expr {
-    color: var(--text-muted);
+    color: #a1a1aa;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .hist-res {
-    color: var(--text);
+    color: #f4f4f6;
     font-weight: 600;
     flex-shrink: 0;
   }
@@ -633,6 +830,7 @@
     padding: 1px 6px;
     font-size: 11px;
     font-family: var(--font-mono);
+    border-radius: 5px;
   }
 
   .keypad {
@@ -651,34 +849,55 @@
     justify-content: center;
     font-family: var(--font-mono);
     font-size: 13px;
-    border-radius: var(--radius);
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #f4f4f6;
+    transition: background 110ms ease, border-color 110ms ease;
   }
 
   .keypad button.fn {
-    background: var(--bg);
-    color: var(--text-muted);
+    background: #1b1c21;
+    color: #a1a1aa;
     font-size: 12px;
   }
 
   .keypad button.fn:hover {
-    color: var(--text);
-    background: var(--bg-hover);
+    color: #ffffff;
+    background: #25262d;
+    border-color: rgba(255, 255, 255, 0.14);
   }
 
   .keypad button.num {
-    background: var(--bg-elevated);
+    background: #22242a;
     font-size: 15px;
     font-weight: 600;
+  }
+
+  .keypad button.num:hover {
+    background: #2c2e36;
+    border-color: rgba(255, 255, 255, 0.16);
   }
 
   .keypad button.op {
-    background: var(--bg-hover);
+    background: #292b33;
     font-size: 15px;
     font-weight: 600;
   }
 
+  .keypad button.op:hover {
+    background: #343741;
+    border-color: rgba(255, 255, 255, 0.18);
+  }
+
   .keypad button.eq {
+    background: #f4f4f6;
+    color: #111215;
+    border-color: #f4f4f6;
     font-size: 17px;
     font-weight: 700;
+  }
+
+  .keypad button.eq:hover {
+    background: #ffffff;
   }
 </style>

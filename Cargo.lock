@@ -131,7 +131,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app-ai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-core",
  "reqwest",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "app-browser"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "adblock",
  "app-ai",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "app-calc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rust_decimal",
  "serde",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "app-chess"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-core",
  "app-p2p",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "app-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "app-note-work"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-ai",
  "app-calc",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "app-p2p"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-core",
  "base64 0.22.1",
@@ -3211,30 +3211,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "490cc448043f947bae3cbee9c203358d62dbee0db12107a74be5c30ccfd09771"
 
 [[package]]
-name = "meitnerium-app"
-version = "0.1.0"
-dependencies = [
- "app-ai",
- "app-browser",
- "app-calc",
- "app-chess",
- "app-core",
- "app-note-work",
- "app-p2p",
- "reqwest",
- "rfd",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tokio",
- "url",
- "webview2-com",
- "windows",
- "windows-core",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4862,6 +4838,31 @@ dependencies = [
  "quote",
  "serde_derive_internals",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "schwartz-quartet-app"
+version = "0.1.1"
+dependencies = [
+ "app-ai",
+ "app-browser",
+ "app-calc",
+ "app-chess",
+ "app-core",
+ "app-note-work",
+ "app-p2p",
+ "base64 0.22.1",
+ "reqwest",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tokio",
+ "url",
+ "webview2-com",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

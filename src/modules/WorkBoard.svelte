@@ -38,6 +38,8 @@
     workUpdateObject,
   } from "../lib/api";
   import NoteFriendDrawer from "../components/NoteFriendDrawer.svelte";
+  import TextContextMenu, { type TextStylePatch } from "../components/TextContextMenu.svelte";
+  import { resolveTextFontCss } from "../lib/keybinds";
   import { shell } from "../lib/stores/shell.svelte";
   import type {
     AiChatMessage,
@@ -76,6 +78,18 @@
   const isWorkReadOnly = $derived(
     p2pRoom.active && p2pRoom.doc_kind === "work" && p2pRoom.my_role === "view_only",
   );
+  const aiAgentEnabled = $derived(
+    shell.settings.developer_tools_enabled && shell.settings.ai_agent_enabled,
+  );
+
+  $effect(() => {
+    if (!aiAgentEnabled && showAi) {
+      showAi = false;
+      if (aiBusy) {
+        void cancelAiRequest();
+      }
+    }
+  });
 
   const DRAG_THRESHOLD_PX = 5;
   const MIN_ZOOM = 0.25;
@@ -145,8 +159,29 @@
     hitConnectorId: EntityId | null;
     hitObjectId: EntityId | null;
   } | null>(null);
+  let textContextMenu = $state<{ x: number; y: number; objectId: EntityId } | null>(null);
   let editingTitle = $state(false);
+
+  const activeContextTextObj = $derived.by(() => {
+    if (!textContextMenu || !board) return null;
+    const found = board.objects.find((o) => o.id === textContextMenu!.objectId);
+    if (!found || found.kind.kind !== "text_box") return null;
+    return found;
+  });
+
+  const activeContextTextBox = $derived(
+    activeContextTextObj?.kind.kind === "text_box" ? activeContextTextObj.kind : null,
+  );
   let titleDraft = $state("");
+  let fileMenuOpen = $state(false);
+  let noteImportMenuOpen = $state(false);
+  let showHints = $state(false);
+
+  function stepZoom(factor: number) {
+    zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom * factor));
+    clampCamera();
+    scheduleRender();
+  }
 
   // Camera state (reactive so DOM overlay transform & Viewport Culling stay synced with Canvas 2D)
   let stageEl = $state<HTMLDivElement | undefined>(undefined);
@@ -279,8 +314,13 @@
       const rect = effectiveRect(obj);
       const isSelected = selectedSet.has(obj.id);
       const isEditing = editingId === obj.id && !obj.locked;
-      const postitBg = obj.kind.kind === "post_it" ? obj.kind.color : null;
-      const lightCard = postitBg ? isLightHex(postitBg) : false;
+      const postitBg =
+        obj.kind.kind === "post_it"
+          ? obj.kind.color
+          : obj.kind.kind === "text_box"
+            ? obj.kind.bg_color
+            : null;
+      const lightCard = postitBg && postitBg !== "transparent" ? isLightHex(postitBg) : false;
       const displayH = obj.kind.kind === "folder" && obj.kind.collapsed ? 64 : rect.height;
       const calMeta =
         obj.kind.kind === "calendar"
@@ -296,6 +336,7 @@
             : null;
       const assetUrl =
         board && assetName ? assetUrls[`${board.doc_generation}:${assetName}`] : undefined;
+      const textBox = obj.kind.kind === "text_box" ? obj.kind : null;
       return {
         obj,
         rect,
@@ -307,6 +348,7 @@
         calMeta,
         calEventDays,
         assetUrl,
+        textBox,
       };
     }),
   );
@@ -754,7 +796,7 @@
     if (!ctx) return;
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#080808";
+    ctx.fillStyle = "#131418";
     ctx.fillRect(0, 0, canvasW, canvasH);
 
     const grid = board?.grid_size ?? 24;
@@ -770,7 +812,7 @@
     if (zoom >= 0.55) {
       const startX = Math.floor(topLeft.x / grid) * grid;
       const startY = Math.floor(topLeft.y / grid) * grid;
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.075)";
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.042)";
       ctx.lineWidth = 1 / zoom;
       ctx.beginPath();
       for (let x = startX; x <= botRight.x; x += grid) {
@@ -786,7 +828,7 @@
 
     const majStartX = Math.floor(topLeft.x / majorStep) * majorStep;
     const majStartY = Math.floor(topLeft.y / majorStep) * majorStep;
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.15)";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.095)";
     ctx.lineWidth = 1 / zoom;
     ctx.beginPath();
     for (let x = majStartX; x <= botRight.x; x += majorStep) {
@@ -800,7 +842,7 @@
     ctx.stroke();
 
     // Subtle origin crosshair at (0, 0)
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.3)";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
     ctx.lineWidth = 1.2 / zoom;
     ctx.beginPath();
     ctx.moveTo(-14 / zoom, 0);
@@ -982,6 +1024,8 @@
         return (o.kind.caption || "Photo").slice(0, 14);
       case "note_import":
         return (o.kind.note_title || "Note").slice(0, 14);
+      case "text_box":
+        return (o.kind.text.trim() || "Text").slice(0, 14);
     }
   }
 
@@ -1094,6 +1138,7 @@
   function handleStagePointerDown(e: PointerEvent) {
     if (!stageEl || !board) return;
     contextMenu = null;
+    textContextMenu = null;
 
     const screenPos = getLocalPos(e);
     hoverScreen = screenPos;
@@ -1493,7 +1538,7 @@
       }
 
       case "right_pending": {
-        // Right-Click Tap (<= 5px): Alt+Right -> Layer Inspector; Plain Right -> Context Menu
+        // Right-Click Tap (<= 5px): Alt+Right -> Layer Inspector; Right-Click on TextBox -> TextContextMenu; Plain Right -> Context Menu
         if (state.shift) {
           return;
         }
@@ -1501,6 +1546,15 @@
           showLayers = !showLayers;
         } else {
           const hitObj = hitTestObjectAtWorld(worldPos);
+          if (hitObj && hitObj.kind.kind === "text_box") {
+            contextMenu = null;
+            textContextMenu = {
+              x: e.clientX,
+              y: e.clientY,
+              objectId: hitObj.id,
+            };
+            return;
+          }
           const hitConn = hitTestConnectorAtWorld(worldPos);
           contextMenu = {
             x: Math.min(e.clientX, window.innerWidth - 220),
@@ -1721,6 +1775,20 @@
           collapsed: false,
         };
         break;
+      case "text_box":
+        rect = defaultRectAt(baseX, baseY, 240, 84);
+        kind = {
+          kind: "text_box",
+          text: "",
+          color: "#000000",
+          font_size: 16,
+          font_family: "sans",
+          bold: false,
+          italic: false,
+          underline: false,
+          bg_color: "#f8f9fb",
+        };
+        break;
       case "photo":
         void runWorkCall(() => workImportPhoto(baseX, baseY), "Importing photo...");
         return;
@@ -1761,13 +1829,54 @@
   }
 
   function handleWindowContextMenu(e: MouseEvent) {
-    // Allow native copy/paste menu inside focused text fields when Shift is NOT held
+    // Allow native copy/paste menu inside non-textbox focused fields when Shift is NOT held
     if (!e.shiftKey && e.target instanceof HTMLElement) {
+      if (e.target.closest("[data-textbox-editor='true']")) {
+        e.preventDefault();
+        return;
+      }
       if (e.target.closest("input, textarea")) {
         return;
       }
     }
     e.preventDefault();
+  }
+
+  function autoFocusTextBox(node: HTMLTextAreaElement) {
+    requestAnimationFrame(() => {
+      node.focus();
+      const len = node.value.length;
+      node.setSelectionRange(len, len);
+    });
+  }
+
+  function patchWorkTextBox(objectId: EntityId, patch: TextStylePatch) {
+    if (!board || isWorkReadOnly) return;
+    const obj = board.objects.find((o) => o.id === objectId);
+    if (!obj || obj.locked || obj.kind.kind !== "text_box") return;
+    commitObjectKind(obj.id, {
+      ...obj.kind,
+      color: patch.color ?? obj.kind.color,
+      font_size: patch.font_size ?? obj.kind.font_size,
+      font_family: patch.font_family ?? obj.kind.font_family,
+      bold: patch.bold ?? obj.kind.bold,
+      italic: patch.italic ?? obj.kind.italic,
+      underline: patch.underline ?? obj.kind.underline,
+      bg_color: patch.bg_color ?? obj.kind.bg_color,
+    });
+  }
+
+  function duplicateWorkTextBox(objectId: EntityId) {
+    if (!board || isWorkReadOnly) return;
+    const obj = board.objects.find((o) => o.id === objectId);
+    if (!obj || obj.kind.kind !== "text_box") return;
+    const rect: Rect2D = {
+      x: obj.rect.x + 24,
+      y: obj.rect.y + 24,
+      width: obj.rect.width,
+      height: obj.rect.height,
+    };
+    void runWorkDelta(() => workAddObject(rect, { ...obj.kind }));
   }
 
   function wireSelectedObjects() {
@@ -2014,6 +2123,29 @@
     const sorted = [...visibleObjs].sort((a, b) => a.z_index - b.z_index || a.id.localeCompare(b.id));
     for (const obj of sorted) {
       const r = obj.rect;
+      if (obj.kind.kind === "text_box") {
+        ctx.save();
+        if (obj.kind.bg_color && obj.kind.bg_color !== "transparent") {
+          ctx.fillStyle = obj.kind.bg_color;
+          ctx.fillRect(r.x, r.y, r.width, r.height);
+          ctx.strokeStyle = isLightHex(obj.kind.bg_color) ? "rgba(0,0,0,0.12)" : "rgba(255,255,255,0.12)";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(r.x, r.y, r.width, r.height);
+        }
+        ctx.beginPath();
+        ctx.rect(r.x, r.y, r.width, r.height);
+        ctx.clip();
+        const fSize = Math.max(10, obj.kind.font_size || 16);
+        const fStyle = obj.kind.italic ? "italic" : "normal";
+        const fWeight = obj.kind.bold ? "700" : "400";
+        ctx.font = `${fStyle} ${fWeight} ${fSize}px ${resolveTextFontCss(obj.kind.font_family)}`;
+        ctx.fillStyle = obj.kind.color || "#000000";
+        ctx.textBaseline = "top";
+        drawWrappedLines(ctx, obj.kind.text || "", r.x + 8, r.y + 8, r.width - 16, fSize * 1.38, r.y + r.height - 6);
+        ctx.restore();
+        continue;
+      }
+
       const h = obj.kind.kind === "folder" && obj.kind.collapsed ? 64 : r.height;
       const bg =
         obj.kind.kind === "post_it"
@@ -2341,6 +2473,8 @@
         return obj.kind.title || "Folder";
       case "note_import":
         return obj.kind.note_title || "Note";
+      case "text_box":
+        return (obj.kind.text.trim() || "Text").slice(0, 28);
     }
   }
 
@@ -2362,12 +2496,18 @@
         return "DIR";
       case "note_import":
         return "NOTE";
+      case "text_box":
+        return "TEXT";
     }
   }
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.code === "Escape") {
       contextMenu = null;
+      textContextMenu = null;
+      fileMenuOpen = false;
+      noteImportMenuOpen = false;
+      showHints = false;
       if (eraserActive) {
         eraserActive = false;
       } else if (wireMode) {
@@ -2514,6 +2654,18 @@
     } else {
       await runWorkCall(() => workGetState(), null, true);
     }
+    workMounted = true;
+  });
+
+  let workMounted = $state(false);
+
+  $effect(() => {
+    if (!workMounted) return;
+    const nextPath = shell.pendingWorkOpenPath;
+    if (nextPath) {
+      shell.pendingWorkOpenPath = null;
+      void runWorkCall(() => workOpenFile(nextPath), "Opening .work...", true);
+    }
   });
 
   onDestroy(() => {
@@ -2534,189 +2686,23 @@
   });
 </script>
 
+<svelte:window
+  onclick={() => {
+    fileMenuOpen = false;
+    noteImportMenuOpen = false;
+    showHints = false;
+    textContextMenu = null;
+  }}
+/>
+
 <div class="work-root">
   <div class="work-toolbar">
-    {#if modeSwitch}
-      {@render modeSwitch()}
-      <div class="sep"></div>
-    {/if}
-
-    <div class="group">
-      <button onclick={handleNewBoard}>
-        New
-      </button>
-      <button onclick={handleOpenBoard}>
-        Open
-      </button>
-      <button
-        class={[board?.dirty && "primary"]}
-        onclick={() => runWorkCall(() => workSaveFile(false), "Saving .work...")}
-        title="Save .work (Ctrl+S)"
-      >
-        Save{board?.dirty ? "*" : ""}
-      </button>
-      <button
-        onclick={() => runWorkCall(() => workSaveFile(true), "Saving .work...")}
-        title="Save As (Ctrl+Shift+S)"
-      >
-        As
-      </button>
-      <button onclick={handleExportPdf} title="Export .work board as PDF">
-        Export PDF
-      </button>
-    </div>
-
-    <div class="sep"></div>
-
-    <div class="group">
-      <button onclick={() => createObject("post_it")} title="Add Post-it">+Post-it</button>
-      <button onclick={() => createObject("checklist")} title="Add Checklist">+List</button>
-      <button onclick={() => createObject("table")} title="Add Table">+Table</button>
-      <button onclick={() => createObject("calendar")} title="Add Calendar">+Cal</button>
-      <button onclick={() => createObject("link")} title="Add Link">+Link</button>
-      <button onclick={() => createObject("photo")} title="Import Photo">+Photo</button>
-      <button onclick={() => createObject("folder")} title="Add Folder">+Folder</button>
-      <button onclick={() => handleImportNote("path")} title="Import .note as Path Link">
-        +Note Link
-      </button>
-      <button onclick={() => handleImportNote("image")} title="Import .note Page 1 as Snapshot Image">
-        +Note Img
-      </button>
-    </div>
-
-    <div class="sep"></div>
-
-    <div class="group">
-      {#if board && board.selected_object_ids.length >= 2}
-        <button
-          class="primary"
-          title="Connect selected cards in order (Marquee or Shift+Left-Click)"
-          onclick={wireSelectedObjects}
-        >
-          Wire ({board.selected_object_ids.length})
-        </button>
-      {:else}
-        <button
-          class={[wireMode && "primary"]}
-          title="Wire mode: drag from one card to another (or Shift+Right-Drag)"
-          onclick={() => {
-            wireMode = !wireMode;
-            if (wireMode) {
-              inkMode = false;
-              eraserActive = false;
-              editingId = null;
-            }
-          }}
-        >
-          Wire
-        </button>
+    <div class="bar-left">
+      {#if modeSwitch}
+        {@render modeSwitch()}
+        <div class="sep"></div>
       {/if}
-      <button
-        class={[inkMode && "primary"]}
-        title="Draw vector ink on board (Esc to exit)"
-        onclick={() => {
-          inkMode = !inkMode;
-          if (inkMode) {
-            eraserActive = false;
-            wireMode = false;
-            editingId = null;
-          }
-        }}
-      >
-        Ink
-      </button>
-      <button
-        class={[eraserActive && "primary"]}
-        title="Safe Eraser: Ink & Connectors ONLY (Middle-Click / Esc)"
-        onclick={() => {
-          eraserActive = !eraserActive;
-          if (eraserActive) {
-            inkMode = false;
-            wireMode = false;
-            editingId = null;
-          }
-        }}
-      >
-        Eraser
-      </button>
-      <button
-        class={[board?.snap_to_grid && "primary"]}
-        title="Toggle Snap to Grid"
-        onclick={() => runWorkDelta(() => workSetGridSnap(!(board?.snap_to_grid ?? true)))}
-      >
-        Snap
-      </button>
-      <button
-        class={[showLayers && "primary"]}
-        title="Toggle Layer Inspector (Alt+Right-Click)"
-        onclick={() => {
-          showLayers = !showLayers;
-          if (showLayers) {
-            showAi = false;
-            onCloseFriends();
-          }
-        }}
-      >
-        Layers ({board?.objects.length ?? 0})
-      </button>
-      <button
-        class={[showAi && "primary"]}
-        title="AI Study Agent (creates Post-its, Checklists, Tables & Connectors)"
-        onclick={() => {
-          showAi = !showAi;
-          if (showAi) {
-            showLayers = false;
-            onCloseFriends();
-          }
-        }}
-      >
-        AI
-      </button>
-      <button
-        class={[(showFriends || (p2pRoom.active && p2pRoom.doc_kind === "work")) && "primary"]}
-        title="Note Friend P2P Collaboration & Room Chat"
-        onclick={() => {
-          if (!showFriends) {
-            showLayers = false;
-            showAi = false;
-          }
-          onToggleFriends();
-        }}
-      >
-        {p2pRoom.active ? `Friends (${p2pRoom.peers.length})` : "Friends"}
-      </button>
-    </div>
 
-    <div class="sep"></div>
-
-    <div class="group">
-      <button disabled={!board?.can_undo} onclick={() => runWorkCall(() => workUndo())}>Undo</button>
-      <button disabled={!board?.can_redo} onclick={() => runWorkCall(() => workRedo())}>Redo</button>
-      {#if board && board.selected_object_ids.length > 0}
-        <button onclick={deleteSelectedOptimistic} title="Delete selected (Del)">
-          Del ({board.selected_object_ids.length})
-        </button>
-      {/if}
-      <button onclick={centerView} title="Fit / Center view">{zoomDisplay}%</button>
-    </div>
-
-    {#if board && board.pending_browser_notes_count > 0}
-      <div class="sep"></div>
-      <button class="primary" onclick={handleDrainBrowserNotes}>
-        Import from Browser ({board.pending_browser_notes_count})
-      </button>
-    {/if}
-  </div>
-
-  {#if localError}
-    <div class="banner err">
-      <span>{localError}</span>
-      <button class="ghost" onclick={() => (localError = null)}>x</button>
-    </div>
-  {/if}
-
-  <div class="status-strip">
-    <div class="doc-title">
       {#if editingTitle}
         <input
           class="title-input"
@@ -2731,63 +2717,423 @@
           }}
         />
       {:else}
+        <div class="menu-anchor">
+          <button
+            type="button"
+            class={["doc-chip", fileMenuOpen && "open"]}
+            title="Board File options (double-click title in menu to rename)"
+            aria-expanded={fileMenuOpen}
+            onclick={(e) => {
+              e.stopPropagation();
+              fileMenuOpen = !fileMenuOpen;
+              if (fileMenuOpen) {
+                noteImportMenuOpen = false;
+                showHints = false;
+              }
+            }}
+          >
+            <span class="doc-name">{board?.title ?? "Untitled Work"}</span>
+            {#if board?.dirty}
+              <span class="dirty-dot" title="Unsaved changes"></span>
+            {/if}
+            <svg class="chev-ico" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path
+                d="M3 4.5L6 7.5L9 4.5"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+
+          {#if fileMenuOpen}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="drop-menu"
+              role="menu"
+              tabindex="-1"
+              onclick={(e) => e.stopPropagation()}
+              onkeydown={(e) => e.key === "Escape" && (fileMenuOpen = false)}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                class="drop-item"
+                onclick={() => {
+                  fileMenuOpen = false;
+                  titleDraft = board?.title ?? "Untitled Work";
+                  editingTitle = true;
+                }}
+              >
+                <span class="drop-item-left">
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M11 2.8L13.2 5L5.4 12.8L2.8 13.2L3.2 10.6L11 2.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                  </svg>
+                  Rename Board
+                </span>
+              </button>
+              <div class="drop-sep"></div>
+              <button
+                type="button"
+                role="menuitem"
+                class="drop-item"
+                onclick={() => {
+                  fileMenuOpen = false;
+                  handleNewBoard();
+                }}
+              >
+                <span class="drop-item-left">
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 2.4L13.2 5.2V10.8L8 13.6L2.8 10.8V5.2L8 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                  </svg>
+                  New Work Board
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="drop-item"
+                onclick={() => {
+                  fileMenuOpen = false;
+                  handleOpenBoard();
+                }}
+              >
+                <span class="drop-item-left">
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M2.5 4.5H6.5L8 6H13.5V12.5H2.5V4.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                  </svg>
+                  Open .work
+                </span>
+              </button>
+              <div class="drop-sep"></div>
+              <button
+                type="button"
+                role="menuitem"
+                class="drop-item"
+                onclick={() => {
+                  fileMenuOpen = false;
+                  void runWorkCall(() => workSaveFile(false), "Saving .work...");
+                }}
+              >
+                <span class="drop-item-left">
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M3.2 2.6H10.8L13.2 5V13.4H3.2V2.6Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                    <path d="M5.5 2.6V6H10V2.6" stroke="currentColor" stroke-width="1.25" />
+                  </svg>
+                  Save{board?.dirty ? "*" : ""}
+                </span>
+                <span class="drop-kbd">Ctrl+S</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="drop-item"
+                onclick={() => {
+                  fileMenuOpen = false;
+                  void runWorkCall(() => workSaveFile(true), "Saving .work...");
+                }}
+              >
+                <span class="drop-item-left">
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M3.2 2.6H10.8L13.2 5V13.4H3.2V2.6Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                  </svg>
+                  Save As...
+                </span>
+                <span class="drop-kbd">Ctrl+⇧+S</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="drop-item"
+                onclick={() => {
+                  fileMenuOpen = false;
+                  void handleExportPdf();
+                }}
+              >
+                <span class="drop-item-left">
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 10.5V3M8 3L5.3 5.7M8 3L10.7 5.7M3 13H13" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  Export PDF
+                </span>
+              </button>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      <button
+        type="button"
+        class={["tb-ico", board?.dirty && "dirty-save"]}
+        onclick={() => void runWorkCall(() => workSaveFile(false), "Saving .work...")}
+        title={board?.dirty ? "Save changes (Ctrl+S)" : "Save .work (Ctrl+S)"}
+        aria-label="Save work board"
+      >
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M3.2 2.6H10.8L13.2 5V13.4H3.2V2.6Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+          <path d="M5.5 2.6V6H10V2.6" stroke="currentColor" stroke-width="1.25" />
+          <rect x="5.4" y="9" width="5.2" height="4.4" stroke="currentColor" stroke-width="1.25" />
+        </svg>
+      </button>
+    </div>
+
+    <div class="bar-center">
+      <div class="ws-seg-track" role="group" aria-label="Board interaction mode">
         <button
-          class="ghost title-btn"
-          title="Click to rename board"
+          type="button"
+          class={["ws-seg-item", !wireMode && !inkMode && !eraserActive && "active-white"]}
+          title="Select &amp; Pan (Esc)"
           onclick={() => {
-            titleDraft = board?.title ?? "Untitled Work";
-            editingTitle = true;
+            wireMode = false;
+            inkMode = false;
+            eraserActive = false;
           }}
         >
-          {board?.title ?? "Untitled Work"}
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M3.5 2.5L12.6 8.2L8.4 9.2L6.8 13.2L3.5 2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+          </svg>
+          <span>Select</span>
+        </button>
+
+        {#if board && board.selected_object_ids.length >= 2}
+          <button
+            type="button"
+            class="ws-seg-item active-white"
+            title="Connect selected cards in order (Marquee or Shift+Left-Click)"
+            onclick={wireSelectedObjects}
+          >
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="3.5" cy="12" r="1.8" stroke="currentColor" stroke-width="1.35" />
+              <circle cx="12.5" cy="4" r="1.8" stroke="currentColor" stroke-width="1.35" />
+              <path d="M5.2 10.8C7.8 9.2 8.2 6.8 10.8 5.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <span>Wire ({board.selected_object_ids.length})</span>
+          </button>
+        {:else}
+          <button
+            type="button"
+            class={["ws-seg-item", wireMode && "active-white"]}
+            title="Wire mode: drag from one card to another (or Shift+Right-Drag)"
+            onclick={() => {
+              wireMode = !wireMode;
+              if (wireMode) {
+                inkMode = false;
+                eraserActive = false;
+                editingId = null;
+              }
+            }}
+          >
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="3.5" cy="12" r="1.8" stroke="currentColor" stroke-width="1.35" />
+              <circle cx="12.5" cy="4" r="1.8" stroke="currentColor" stroke-width="1.35" />
+              <path d="M5.2 10.8C7.8 9.2 8.2 6.8 10.8 5.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <span>Wire</span>
+          </button>
+        {/if}
+
+        <button
+          type="button"
+          class={["ws-seg-item", inkMode && "active-white"]}
+          title="Draw vector ink on board (Esc to exit)"
+          onclick={() => {
+            inkMode = !inkMode;
+            if (inkMode) {
+              eraserActive = false;
+              wireMode = false;
+              editingId = null;
+            }
+          }}
+        >
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M11.2 2.5L13.5 4.8L5.4 12.9L2.5 13.5L3.1 10.6L11.2 2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+          </svg>
+          <span>Ink</span>
+        </button>
+
+        <button
+          type="button"
+          class={["ws-seg-item", eraserActive && "active-white"]}
+          title="Safe Eraser: Ink &amp; Connectors ONLY (Middle-Click / Esc)"
+          onclick={() => {
+            eraserActive = !eraserActive;
+            if (eraserActive) {
+              inkMode = false;
+              wireMode = false;
+              editingId = null;
+            }
+          }}
+        >
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M9.4 3.2L13.3 7.1L7.8 12.6H4.6L2.7 10.7L9.4 3.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+          </svg>
+          <span>Eraser</span>
+        </button>
+      </div>
+
+      <button
+        type="button"
+        class={["ws-pill", board?.snap_to_grid && "active"]}
+        title="Toggle Snap to Grid"
+        onclick={() => void runWorkDelta(() => workSetGridSnap(!(board?.snap_to_grid ?? true)))}
+      >
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M2.5 5.5H13.5M2.5 10.5H13.5M5.5 2.5V13.5M10.5 2.5V13.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+        </svg>
+        <span>Snap</span>
+      </button>
+    </div>
+
+    <div class="bar-right">
+      {#if board && board.pending_browser_notes_count > 0}
+        <button type="button" class="ws-pill primary" onclick={handleDrainBrowserNotes}>
+          Import Browser ({board.pending_browser_notes_count})
         </button>
       {/if}
-      <span class="tag">
-        {visibleObjects.length}/{board?.objects.length ?? 0} visible
-      </span>
-      {#if p2pRoom.active && p2pRoom.doc_kind === "work"}
-        <span class="tag">P2P · {p2pRoom.peers.length} · {p2pRoom.my_role}</span>
+
+      {#if board && board.selected_object_ids.length > 0}
+        <button
+          type="button"
+          class="ws-pill"
+          onclick={deleteSelectedOptimistic}
+          title="Delete selected (Del)"
+        >
+          Del ({board.selected_object_ids.length})
+        </button>
       {/if}
-      {#if editingId !== null}
-        <span class="tag active-tag">Editing #{editingId} (Esc to finish)</span>
-      {:else if eraserActive}
-        <span class="tag active-tag">Safe Eraser: Ink &amp; Wires only</span>
-      {:else if wireMode}
-        <span class="tag active-tag">Wire Mode: Drag card → card (Esc to exit)</span>
-      {:else if inkMode}
-        <span class="tag active-tag">Ink Draw</span>
+
+      <button
+        type="button"
+        class="tb-ico"
+        disabled={!board?.can_undo}
+        onclick={() => void runWorkCall(() => workUndo())}
+        title="Undo (Ctrl+Z)"
+        aria-label="Undo"
+      >
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M5.5 4.2L2.6 7.1L5.5 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M3.2 7.1H9.8A3.3 3.3 0 0 1 9.8 13.7H7.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="tb-ico"
+        disabled={!board?.can_redo}
+        onclick={() => void runWorkCall(() => workRedo())}
+        title="Redo (Ctrl+Y)"
+        aria-label="Redo"
+      >
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M10.5 4.2L13.4 7.1L10.5 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M12.8 7.1H6.2A3.3 3.3 0 0 0 6.2 13.7H8.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+        </svg>
+      </button>
+
+      <div class="sep"></div>
+
+      <button
+        type="button"
+        class={["ws-pill", showLayers && "active"]}
+        title="Toggle Layer Inspector (Alt+Right-Click)"
+        onclick={() => {
+          showLayers = !showLayers;
+          if (showLayers) {
+            showAi = false;
+            onCloseFriends();
+          }
+        }}
+      >
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M8 2.6L13.5 5.6L8 8.6L2.5 5.6L8 2.6Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+          <path d="M2.5 8.4L8 11.4L13.5 8.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M2.5 11.2L8 14.2L13.5 11.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span>Layers</span>
+        <span class="mini-tag">{board?.objects.length ?? 0}</span>
+      </button>
+
+      {#if aiAgentEnabled}
+        <button
+          type="button"
+          class={["ws-pill", showAi && "active"]}
+          title="AI Study Agent (creates Post-its, Checklists, Tables &amp; Connectors)"
+          onclick={() => {
+            showAi = !showAi;
+            if (showAi) {
+              showLayers = false;
+              onCloseFriends();
+            }
+          }}
+        >
+          AI
+        </button>
       {/if}
+
+      <button
+        type="button"
+        class={[
+          "ws-pill",
+          p2pRoom.active && p2pRoom.doc_kind === "work"
+            ? "live"
+            : showFriends && "active",
+        ]}
+        title="Note Friend P2P Collaboration &amp; Room Chat"
+        onclick={() => {
+          if (!showFriends) {
+            showLayers = false;
+            showAi = false;
+          }
+          onToggleFriends();
+        }}
+      >
+        {#if p2pRoom.active && p2pRoom.doc_kind === "work"}
+          <span class="live-dot" aria-hidden="true"></span>
+        {/if}
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="6.2" cy="5.5" r="2.3" stroke="currentColor" stroke-width="1.35" />
+          <path d="M2.4 13C2.7 10.6 4.2 9.5 6.2 9.5C8.2 9.5 9.7 10.6 10 13" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+          <circle cx="11.3" cy="6.2" r="1.7" stroke="currentColor" stroke-width="1.3" />
+          <path d="M10.7 9.8C12.2 10 13.3 10.9 13.6 12.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+        </svg>
+        <span>{p2pRoom.active ? `Friends (${p2pRoom.peers.length})` : "Friends"}</span>
+      </button>
     </div>
-    <span class="hints">
-      Tap: Select/Edit · Shift+Click / Right-Drag: Multi-Select → Wire · Shift+Right-Drag: Quick Wire · Alt+Right: Layers · Mid-Click: Eraser
-    </span>
-    {#if busyMessage}
-      <span class="tag">{busyMessage}</span>
-    {:else if statusNotice}
-      <span class="tag">{statusNotice}</span>
-    {/if}
   </div>
 
+  {#if localError}
+    <div class="banner err">
+      <span>{localError}</span>
+      <button type="button" class="banner-x" onclick={() => (localError = null)}>×</button>
+    </div>
+  {/if}
+
   <div class="work-body">
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      class={[
-        "work-stage",
-        eraserActive && "eraser-cursor",
-        (inkMode || wireMode) && "ink-cursor",
-        isPanning && "pan-cursor",
-      ]}
-      bind:this={stageEl}
-      onpointerdown={handleStagePointerDown}
-      onpointermove={handleStagePointerMove}
-      onpointerup={handleStagePointerUp}
-      onpointerleave={() => {
-        hoverScreen = null;
-        if (eraserActive) scheduleRender();
-      }}
-      onwheel={handleWheel}
-      oncontextmenu={(e) => e.preventDefault()}
-    >
+    <div class="work-canvas-wrap">
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class={[
+          "work-stage",
+          eraserActive && "eraser-cursor",
+          (inkMode || wireMode) && "ink-cursor",
+          isPanning && "pan-cursor",
+        ]}
+        bind:this={stageEl}
+        onpointerdown={(e) => {
+          fileMenuOpen = false;
+          noteImportMenuOpen = false;
+          showHints = false;
+          handleStagePointerDown(e);
+        }}
+        onpointermove={handleStagePointerMove}
+        onpointerup={handleStagePointerUp}
+        onpointerleave={() => {
+          hoverScreen = null;
+          if (eraserActive) scheduleRender();
+        }}
+        onwheel={handleWheel}
+        oncontextmenu={(e) => e.preventDefault()}
+      >
       <canvas class="work-canvas" bind:this={canvasEl}></canvas>
 
       <!-- GPU-accelerated DOM Overlay with Viewport Culling -->
@@ -2800,6 +3146,7 @@
             class={[
               "work-card",
               `kind-${card.obj.kind.kind}`,
+              card.textBox?.bg_color === "transparent" && "transparent-box",
               card.isSelected && "selected",
               card.isEditing && "editing",
               wireHoverId === card.obj.id && "wire-target",
@@ -2809,6 +3156,48 @@
             data-object-id={card.obj.id}
             style={`left: ${card.rect.x}px; top: ${card.rect.y}px; width: ${card.rect.width}px; height: ${card.displayH}px; z-index: ${card.obj.z_index};${card.postitBg ? ` background: ${card.postitBg};` : ""}`}
           >
+            {#if card.textBox}
+              <!-- Clean borderless/paper Text Box (Right-click for Size/Color/Style/Font) -->
+              <div
+                class={["textbox-wrap", card.textBox.bg_color === "transparent" && "transparent"]}
+                oncontextmenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  contextMenu = null;
+                  textContextMenu = { x: e.clientX, y: e.clientY, objectId: card.obj.id };
+                }}
+              >
+                {#if card.isEditing}
+                  <textarea
+                    class="textbox-editor"
+                    data-textbox-editor="true"
+                    {@attach autoFocusTextBox}
+                    value={card.textBox.text}
+                    placeholder="Type text..."
+                    style={`color: ${card.textBox.color}; font-size: ${card.textBox.font_size}px; font-family: ${resolveTextFontCss(card.textBox.font_family)}; font-weight: ${card.textBox.bold ? 700 : 400}; font-style: ${card.textBox.italic ? "italic" : "normal"}; text-decoration: ${card.textBox.underline ? "underline" : "none"};`}
+                    onchange={(e) =>
+                      card.obj.kind.kind === "text_box" &&
+                      commitObjectKind(card.obj.id, { ...card.obj.kind, text: e.currentTarget.value })}
+                    oncontextmenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (card.obj.kind.kind === "text_box" && e.currentTarget.value !== card.obj.kind.text) {
+                        commitObjectKind(card.obj.id, { ...card.obj.kind, text: e.currentTarget.value });
+                      }
+                      contextMenu = null;
+                      textContextMenu = { x: e.clientX, y: e.clientY, objectId: card.obj.id };
+                    }}
+                  ></textarea>
+                {:else}
+                  <div
+                    class={["textbox-read", !card.textBox.text && "placeholder"]}
+                    style={`color: ${card.textBox.color}; font-size: ${card.textBox.font_size}px; font-family: ${resolveTextFontCss(card.textBox.font_family)}; font-weight: ${card.textBox.bold ? 700 : 400}; font-style: ${card.textBox.italic ? "italic" : "normal"}; text-decoration: ${card.textBox.underline ? "underline" : "none"};`}
+                  >
+                    {card.textBox.text || "Tap again to type (Right-click for style)"}
+                  </div>
+                {/if}
+              </div>
+            {:else}
             <!-- Card Header -->
             <div class="card-head">
               <span class="kind-pill">{kindShortTag(card.obj.kind.kind)}</span>
@@ -3154,6 +3543,7 @@
                 {/if}
               {/if}
             </div>
+            {/if}
 
             {#if card.isSelected && !card.obj.locked}
               <div class="resize-handle" data-resize-id={card.obj.id} title="Drag to resize"></div>
@@ -3161,13 +3551,220 @@
           </div>
         {/each}
       </div>
+      </div>
+
+      <!-- Floating Mode / Busy / P2P Toast (top-left of canvas, non-blocking) -->
+      {#if editingId !== null || eraserActive || wireMode || inkMode || busyMessage || statusNotice || (p2pRoom.active && p2pRoom.doc_kind === "work")}
+        <div class="board-toast">
+          {#if p2pRoom.active && p2pRoom.doc_kind === "work"}
+            <span class="toast-p2p">
+              <span class="live-dot" aria-hidden="true"></span>
+              P2P · {p2pRoom.peers.length} · {p2pRoom.my_role}
+            </span>
+          {/if}
+          {#if editingId !== null}
+            <span class="toast-mode">Editing card (Esc to finish)</span>
+          {:else if eraserActive}
+            <span class="toast-mode">Safe Eraser: Ink &amp; Wires only</span>
+          {:else if wireMode}
+            <span class="toast-mode">Wire Mode: Drag card → card (Esc to exit)</span>
+          {:else if inkMode}
+            <span class="toast-mode">Ink Draw (Esc to exit)</span>
+          {/if}
+          {#if busyMessage}
+            <span>{busyMessage}</span>
+          {:else if statusNotice}
+            <span>{statusNotice}</span>
+          {/if}
+        </div>
+      {/if}
+
+      <!-- Bottom Overlay Row: Creation Dock + Board HUD (Zero Collision) -->
+      <div class="work-bottom-bar">
+        <div class="work-bottom-spacer"></div>
+        <div class="work-dock" role="toolbar" aria-label="Add object to board">
+          <button type="button" class="dock-btn" onclick={() => createObject("text_box")} title="Add Text (Default Black 16px)">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M3.2 4V3H12.8V4M8 3V13M6.2 13H9.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Text</span>
+          </button>
+          <button type="button" class="dock-btn" onclick={() => createObject("post_it")} title="Add Post-it">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M3 2.5H13V10L10 13H3V2.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+              <path d="M10 13V10H13" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+            </svg>
+            <span>Post-it</span>
+          </button>
+          <button type="button" class="dock-btn" onclick={() => createObject("checklist")} title="Add Checklist">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.6" y="3.2" width="3.2" height="3.2" rx="0.8" stroke="currentColor" stroke-width="1.3" />
+              <path d="M7.6 4.8H13.4M7.6 11.2H13.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              <rect x="2.6" y="9.6" width="3.2" height="3.2" rx="0.8" stroke="currentColor" stroke-width="1.3" />
+            </svg>
+            <span>Checklist</span>
+          </button>
+          <button type="button" class="dock-btn" onclick={() => createObject("table")} title="Add Table">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.5" y="3" width="11" height="10" rx="1.4" stroke="currentColor" stroke-width="1.35" />
+              <path d="M2.5 6.4H13.5M7.2 6.4V13" stroke="currentColor" stroke-width="1.3" />
+            </svg>
+            <span>Table</span>
+          </button>
+          <button type="button" class="dock-btn" onclick={() => createObject("calendar")} title="Add Calendar">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.5" y="3.5" width="11" height="10" rx="1.5" stroke="currentColor" stroke-width="1.35" />
+              <path d="M2.5 6.6H13.5M5.5 2V4M10.5 2V4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+            </svg>
+            <span>Calendar</span>
+          </button>
+          <button type="button" class="dock-btn" onclick={() => createObject("link")} title="Add Link">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M6.8 9.2L9.2 6.8M5.8 11.4L4.4 10A2.4 2.4 0 0 1 4.4 6.6L6.2 4.8A2.4 2.4 0 0 1 9.6 4.8L10.2 5.4M10.2 4.6L11.6 6A2.4 2.4 0 0 1 11.6 9.4L9.8 11.2A2.4 2.4 0 0 1 6.4 11.2L5.8 10.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+            </svg>
+            <span>Link</span>
+          </button>
+          <button type="button" class="dock-btn" onclick={() => createObject("photo")} title="Import Photo">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.5" y="3" width="11" height="10" rx="1.5" stroke="currentColor" stroke-width="1.35" />
+              <circle cx="5.8" cy="6.2" r="1.1" stroke="currentColor" stroke-width="1.2" />
+              <path d="M3 11.2L6.2 8.2L8.8 10.6L10.8 8.8L13.2 11.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Photo</span>
+          </button>
+          <button type="button" class="dock-btn" onclick={() => createObject("folder")} title="Add Folder">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.5 4.2H6.4L7.8 5.8H13.5V12.5H2.5V4.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+            </svg>
+            <span>Folder</span>
+          </button>
+
+          <div class="dock-sep"></div>
+
+          <div class="menu-anchor">
+            <button
+              type="button"
+              class={["dock-btn", noteImportMenuOpen && "active"]}
+              title="Import .note file"
+              aria-expanded={noteImportMenuOpen}
+              onclick={(e) => {
+                e.stopPropagation();
+                noteImportMenuOpen = !noteImportMenuOpen;
+                if (noteImportMenuOpen) {
+                  fileMenuOpen = false;
+                  showHints = false;
+                }
+              }}
+            >
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M4.2 2.4H9.6L12.4 5.2V13.6H4.2V2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                <path d="M9.4 2.4V5.4H12.4" stroke="currentColor" stroke-width="1.3" />
+              </svg>
+              <span>+ Note ▾</span>
+            </button>
+
+            {#if noteImportMenuOpen}
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div
+                class="drop-menu drop-up"
+                role="menu"
+                tabindex="-1"
+                onclick={(e) => e.stopPropagation()}
+                onkeydown={(e) => e.key === "Escape" && (noteImportMenuOpen = false)}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="drop-item"
+                  onclick={() => {
+                    noteImportMenuOpen = false;
+                    void handleImportNote("path");
+                  }}
+                >
+                  Import .note (Path Link)
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="drop-item"
+                  onclick={() => {
+                    noteImportMenuOpen = false;
+                    void handleImportNote("image");
+                  }}
+                >
+                  Import .note (Page 1 Snapshot)
+                </button>
+              </div>
+            {/if}
+          </div>
+        </div>
+
+        <div class="work-hud-wrap">
+          <div class="canvas-hud">
+            <span class="hud-mono">{visibleObjects.length}/{board?.objects.length ?? 0} visible</span>
+            <span class="hud-sep"></span>
+            <button type="button" class="hud-btn" title="Zoom out" onclick={() => stepZoom(1 / 1.15)}>−</button>
+            <button type="button" class="hud-btn" title="Fit / Center view" onclick={centerView}>{zoomDisplay}%</button>
+            <button type="button" class="hud-btn" title="Zoom in" onclick={() => stepZoom(1.15)}>+</button>
+            <span class="hud-sep"></span>
+            <button
+              type="button"
+              class={["hud-btn", showHints && "active"]}
+              title="Board controls"
+              aria-label="Board controls"
+              onclick={(e) => {
+                e.stopPropagation();
+                showHints = !showHints;
+                if (showHints) {
+                  fileMenuOpen = false;
+                  noteImportMenuOpen = false;
+                }
+              }}
+            >
+              ?
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {#if showHints}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="hints-popover"
+          role="dialog"
+          aria-label="Board controls"
+          tabindex="-1"
+          onclick={(e) => e.stopPropagation()}
+          onkeydown={(e) => e.key === "Escape" && (showHints = false)}
+        >
+          <div class="hints-title">Board Controls</div>
+          <div class="hint-row"><span>Select / Edit Card</span><span class="hint-key">Tap</span></div>
+          <div class="hint-row"><span>Multi-Select → Wire</span><span class="hint-key">Right-Drag</span></div>
+          <div class="hint-row"><span>Quick Wire Card → Card</span><span class="hint-key">Shift + Right</span></div>
+          <div class="hint-row"><span>Layer Inspector</span><span class="hint-key">Alt + Right</span></div>
+          <div class="hint-row"><span>Safe Eraser</span><span class="hint-key">Mid-Click</span></div>
+        </div>
+      {/if}
     </div>
 
     {#if showLayers && board}
       <aside class="layer-drawer" aria-label="Layer Inspector">
         <div class="drawer-head">
-          <strong>Layers ({layerObjects.length})</strong>
-          <button class="mini-btn" onclick={() => (showLayers = false)}>x</button>
+          <div class="drawer-title">
+            <strong>Layers</strong>
+            <span class="mini-tag">{layerObjects.length}</span>
+          </div>
+          <button
+            type="button"
+            class="drawer-close"
+            onclick={() => (showLayers = false)}
+            title="Close Layers"
+            aria-label="Close Layers"
+          >
+            <svg viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M3.2 3.2L10.8 10.8M10.8 3.2L3.2 10.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+          </button>
         </div>
         {#if layerObjects.length === 0}
           <p class="drawer-empty">No objects on board yet.</p>
@@ -3176,7 +3773,8 @@
             {#each layerObjects as obj (obj.id)}
               <li class={[selectedSet.has(obj.id) && "selected"]}>
                 <button
-                  class="layer-select ghost"
+                  type="button"
+                  class="layer-select"
                   onclick={() => {
                     void runWorkDelta(() => workSelectById(obj.id, false));
                     focusObject(obj);
@@ -3184,46 +3782,67 @@
                 >
                   <span class="kind-pill">{kindShortTag(obj.kind.kind)}</span>
                   <span class="layer-name">{objectLabel(obj)}</span>
-                  <span class="layer-z">z{obj.z_index}</span>
                 </button>
                 <div class="layer-actions">
                   <button
-                    class="mini-btn"
+                    type="button"
+                    class={["layer-ico", obj.visible && "on"]}
                     title={obj.visible ? "Hide layer" : "Show layer"}
+                    aria-label={obj.visible ? "Hide layer" : "Show layer"}
                     onclick={() =>
-                      runWorkDelta(() => workSetLayer(obj.id, !obj.visible, null, null))}
+                      void runWorkDelta(() => workSetLayer(obj.id, !obj.visible, null, null))}
                   >
-                    {obj.visible ? "V" : "-"}
+                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M1.8 8C3.2 5.2 5.4 4 8 4C10.6 4 12.8 5.2 14.2 8C12.8 10.8 10.6 12 8 12C5.4 12 3.2 10.8 1.8 8Z" stroke="currentColor" stroke-width="1.3" />
+                      <circle cx="8" cy="8" r="1.7" stroke="currentColor" stroke-width="1.3" />
+                    </svg>
                   </button>
                   <button
-                    class="mini-btn"
+                    type="button"
+                    class={["layer-ico", obj.locked && "on"]}
                     title={obj.locked ? "Unlock layer" : "Lock layer"}
+                    aria-label={obj.locked ? "Unlock layer" : "Lock layer"}
                     onclick={() =>
-                      runWorkDelta(() => workSetLayer(obj.id, null, !obj.locked, null))}
+                      void runWorkDelta(() => workSetLayer(obj.id, null, !obj.locked, null))}
                   >
-                    {obj.locked ? "L" : "U"}
+                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="3.5" y="7" width="9" height="6.2" rx="1.4" stroke="currentColor" stroke-width="1.3" />
+                      <path d="M5.6 7V5.2A2.4 2.4 0 0 1 10.4 5.2V7" stroke="currentColor" stroke-width="1.3" />
+                    </svg>
                   </button>
                   <button
-                    class="mini-btn"
+                    type="button"
+                    class="layer-ico"
                     title="Bring forward"
-                    onclick={() => runWorkDelta(() => workSetLayer(obj.id, null, null, 1))}
+                    aria-label="Bring forward"
+                    onclick={() => void runWorkDelta(() => workSetLayer(obj.id, null, null, 1))}
                   >
-                    ▲
+                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M4.5 9.5L8 6L11.5 9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
                   </button>
                   <button
-                    class="mini-btn"
+                    type="button"
+                    class="layer-ico"
                     title="Send backward"
-                    onclick={() => runWorkDelta(() => workSetLayer(obj.id, null, null, -1))}
+                    aria-label="Send backward"
+                    onclick={() => void runWorkDelta(() => workSetLayer(obj.id, null, null, -1))}
                   >
-                    ▼
+                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M4.5 6.5L8 10L11.5 6.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
                   </button>
                   <button
-                    class="mini-btn"
+                    type="button"
+                    class="layer-ico danger"
                     title="Delete layer"
+                    aria-label="Delete layer"
                     disabled={obj.locked}
                     onclick={() => deleteObjectsOptimistic([obj.id])}
                   >
-                    ✕
+                    <svg viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                      <path d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                    </svg>
                   </button>
                 </div>
               </li>
@@ -3233,7 +3852,7 @@
       </aside>
     {/if}
 
-    {#if showAi}
+    {#if showAi && aiAgentEnabled}
       <aside class="ai-drawer" aria-label="AI Study Assistant">
         <div class="drawer-head">
           <div class="ai-head-title">
@@ -3369,6 +3988,14 @@
         <div class="ctx-sep"></div>
       {/if}
       <button
+        class="primary"
+        onclick={() =>
+          contextMenu && createObject("text_box", { x: contextMenu.worldX, y: contextMenu.worldY })}
+      >
+        + Add Text
+      </button>
+      <div class="ctx-sep"></div>
+      <button
         class="ghost"
         onclick={() =>
           contextMenu && createObject("post_it", { x: contextMenu.worldX, y: contextMenu.worldY })}
@@ -3477,6 +4104,27 @@
       </button>
     </div>
   {/if}
+
+  {#if textContextMenu && activeContextTextObj && activeContextTextBox}
+    <TextContextMenu
+      x={textContextMenu.x}
+      y={textContextMenu.y}
+      color={activeContextTextBox.color}
+      fontSize={activeContextTextBox.font_size}
+      fontFamily={activeContextTextBox.font_family}
+      bold={activeContextTextBox.bold}
+      italic={activeContextTextBox.italic}
+      underline={activeContextTextBox.underline}
+      bgColor={activeContextTextBox.bg_color}
+      onEditText={() => {
+        editingId = activeContextTextObj.id;
+      }}
+      onChange={(patch) => patchWorkTextBox(activeContextTextObj.id, patch)}
+      onDuplicate={() => duplicateWorkTextBox(activeContextTextObj.id)}
+      onDelete={() => deleteObjectsOptimistic([activeContextTextObj.id])}
+      onClose={() => (textContextMenu = null)}
+    />
+  {/if}
 </div>
 
 <style>
@@ -3486,113 +4134,256 @@
     width: 100%;
     height: 100%;
     min-height: 0;
-    background: var(--bg);
+    background: #141519;
+    color: #f4f4f6;
     position: relative;
   }
 
   .work-toolbar {
-    min-height: 38px;
-    padding: 4px 8px;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-elevated);
+    height: 46px;
+    padding: 0 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    background: #1e1f24;
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
+    justify-content: space-between;
+    gap: 8px;
     flex-shrink: 0;
+    position: relative;
+    z-index: 30;
   }
 
-  .work-toolbar button {
-    padding: 3px 7px;
-    font-size: 12px;
-    font-family: var(--font-mono);
-  }
-
-  .work-toolbar button:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
-  }
-
-  .group {
+  .bar-left,
+  .bar-center,
+  .bar-right {
     display: flex;
     align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .bar-center {
+    flex: 1;
+    justify-content: center;
   }
 
   .sep {
     width: 1px;
     height: 18px;
-    background: var(--border);
+    background: rgba(255, 255, 255, 0.1);
+    flex-shrink: 0;
+  }
+
+  .tb-ico {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border-radius: 8px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: #d4d4d8;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .tb-ico svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .tb-ico:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+  }
+
+  .tb-ico.dirty-save {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.16);
+  }
+
+  .tb-ico:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+
+  .menu-anchor {
+    position: relative;
+  }
+
+  .doc-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid transparent;
+    max-width: 220px;
+    color: #f4f4f6;
+  }
+
+  .doc-chip:hover,
+  .doc-chip.open {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.12);
+  }
+
+  .doc-name {
+    font-size: 12.5px;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .title-input {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 8px;
+    background: #1a1b20;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    font-size: 12.5px;
+    color: #ffffff;
+    width: 190px;
+  }
+
+  .dirty-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #e4e4e7;
+    flex-shrink: 0;
+  }
+
+  .mini-tag {
+    font-size: 10px;
+    font-family: var(--font-mono);
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: #1a1b20;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #d4d4d8;
+    flex-shrink: 0;
+  }
+
+  .chev-ico {
+    width: 11px;
+    height: 11px;
+    color: #9ca3af;
+    flex-shrink: 0;
+  }
+
+  .live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #22c55e;
+    flex-shrink: 0;
+  }
+
+  .drop-menu {
+    position: absolute;
+    top: 36px;
+    left: 0;
+    z-index: 60;
+    width: 214px;
+    padding: 6px;
+    border-radius: 11px;
+    background: rgba(28, 29, 34, 0.97);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(18px);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .drop-menu.drop-up {
+    top: auto;
+    bottom: 40px;
+    left: auto;
+    right: 0;
+    width: 224px;
+  }
+
+  .drop-item {
+    width: 100%;
+    padding: 6px 9px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: #d4d4d8;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    text-align: left;
+  }
+
+  .drop-item:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
+  }
+
+  .drop-item-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .drop-item-left svg {
+    width: 14px;
+    height: 14px;
+    color: #9ca3af;
+  }
+
+  .drop-kbd {
+    font-size: 10.5px;
+    font-family: var(--font-mono);
+    color: #9ca3af;
+  }
+
+  .drop-sep {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.08);
+    margin: 4px 2px;
   }
 
   .banner.err {
-    padding: 4px 10px;
-    background: var(--text);
-    color: var(--bg);
+    padding: 6px 12px;
+    background: #27282d;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    color: #fca5a5;
     font-size: 12px;
     display: flex;
     justify-content: space-between;
     align-items: center;
   }
 
-  .status-strip {
-    height: 24px;
-    padding: 0 10px;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    font-size: 11px;
-    font-family: var(--font-mono);
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .doc-title {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--text);
-    min-width: 0;
-  }
-
-  .title-btn {
-    padding: 0 4px;
-    font-size: 11px;
-    font-family: var(--font-mono);
-    font-weight: 600;
-  }
-
-  .title-input {
-    height: 20px;
-    padding: 0 6px;
-    font-size: 11px;
-    font-family: var(--font-mono);
-    width: 160px;
-  }
-
-  .hints {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .banner-x {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: #e4e4e7;
   }
 
   .tag {
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 0 5px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 5px;
+    padding: 1px 6px;
     font-size: 10px;
-    color: var(--text);
+    font-family: var(--font-mono);
+    background: #25262b;
+    color: #d4d4d8;
     flex-shrink: 0;
-  }
-
-  .active-tag {
-    background: var(--text);
-    color: var(--bg);
-    border-color: var(--text);
   }
 
   .work-body {
@@ -3603,13 +4394,22 @@
     overflow: hidden;
   }
 
+  .work-canvas-wrap {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    position: relative;
+    display: flex;
+    overflow: hidden;
+  }
+
   .work-stage {
     flex: 1;
     min-width: 0;
     min-height: 0;
     position: relative;
     overflow: hidden;
-    background: #080808;
+    background: #131418;
     user-select: none;
     touch-action: none;
   }
@@ -3644,10 +4444,11 @@
 
   .work-card {
     position: absolute;
-    background: #141416;
-    color: #f4f4f5;
-    border: 1px solid #3f3f46;
-    border-radius: 6px;
+    background: rgba(30, 31, 36, 0.96);
+    color: #f4f4f6;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 11px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -3655,40 +4456,51 @@
   }
 
   .work-card.light-card {
-    color: #111111;
-    border-color: #a1a1aa;
+    color: #18191e;
+    border-color: rgba(0, 0, 0, 0.16);
+  }
+
+  .work-card.light-card .card-head {
+    border-bottom-color: rgba(0, 0, 0, 0.1);
+  }
+
+  .work-card.light-card .kind-pill {
+    background: rgba(0, 0, 0, 0.07);
+    border-color: rgba(0, 0, 0, 0.14);
+    color: #3f3f46;
   }
 
   .work-card.light-card input,
   .work-card.light-card textarea {
-    color: #111111;
+    color: #18191e;
     background: rgba(255, 255, 255, 0.55);
-    border-color: #a1a1aa;
+    border-color: rgba(0, 0, 0, 0.18);
   }
 
   .work-card.kind-folder {
-    background: rgba(24, 24, 27, 0.72);
-    border-style: dashed;
-    border-color: #71717a;
+    background: rgba(24, 25, 30, 0.52);
+    border: 1.5px dashed rgba(255, 255, 255, 0.18);
+    box-shadow: none;
   }
 
   .work-card.selected {
-    border-color: #ffffff;
-    outline: 1.5px solid #ffffff;
-    outline-offset: -1px;
+    border-color: rgba(255, 255, 255, 0.88);
+    box-shadow:
+      0 0 0 1.5px rgba(255, 255, 255, 0.88),
+      0 16px 40px rgba(0, 0, 0, 0.5);
   }
 
   .work-card.editing {
     border-color: #60a5fa;
-    outline: 2px solid #60a5fa;
-    outline-offset: -1px;
+    box-shadow:
+      0 0 0 2px #60a5fa,
+      0 16px 40px rgba(0, 0, 0, 0.5);
     user-select: text;
   }
 
   .work-card.wire-target {
     border-color: #60a5fa;
-    outline: 2.5px solid #60a5fa;
-    outline-offset: 0;
+    box-shadow: 0 0 0 2.5px #60a5fa;
   }
 
   .work-card.locked {
@@ -3697,24 +4509,26 @@
   }
 
   .card-head {
-    height: 26px;
-    padding: 0 6px;
-    border-bottom: 1px solid rgba(128, 128, 128, 0.25);
+    height: 32px;
+    padding: 0 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 7px;
     flex-shrink: 0;
-    font-size: 11px;
-    font-family: var(--font-mono);
+    font-size: 12px;
   }
 
   .kind-pill {
-    font-size: 9px;
+    font-size: 9.5px;
     font-family: var(--font-mono);
-    padding: 1px 4px;
-    border: 1px solid currentColor;
-    border-radius: 3px;
-    opacity: 0.75;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: #27282d;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #d4d4d8;
     flex-shrink: 0;
   }
 
@@ -3730,10 +4544,10 @@
   .card-title-input {
     flex: 1;
     min-width: 0;
-    height: 20px;
-    padding: 0 4px;
-    font-size: 11px;
-    font-family: var(--font-mono);
+    height: 22px;
+    padding: 0 6px;
+    border-radius: 6px;
+    font-size: 12px;
   }
 
   .card-head-actions {
@@ -3744,35 +4558,37 @@
 
   .lock-mark {
     font-size: 10px;
+    font-family: var(--font-mono);
     font-weight: 700;
-    padding: 0 4px;
+    padding: 1px 5px;
     border: 1px solid currentColor;
-    border-radius: 3px;
+    border-radius: 4px;
+    opacity: 0.8;
   }
 
   .card-body {
     flex: 1;
     min-height: 0;
-    padding: 6px;
+    padding: 9px 10px;
     overflow: auto;
     display: flex;
     flex-direction: column;
-    gap: 5px;
-    font-size: 12px;
+    gap: 6px;
+    font-size: 12.5px;
   }
 
   .swatch-row {
     display: flex;
-    gap: 4px;
+    gap: 5px;
     flex-shrink: 0;
   }
 
   .mini-swatch {
-    width: 14px;
-    height: 14px;
+    width: 15px;
+    height: 15px;
     padding: 0;
     border-radius: 50%;
-    border: 1px solid #71717a;
+    border: 1px solid rgba(255, 255, 255, 0.25);
   }
 
   .mini-swatch.active {
@@ -3785,15 +4601,85 @@
     min-height: 70px;
     width: 100%;
     resize: none;
-    font-size: 12px;
-    padding: 4px;
+    font-size: 12.5px;
+    padding: 6px;
+    border-radius: 7px;
+    background: #1a1b20;
+    border: 1px solid rgba(255, 255, 255, 0.12);
     font-family: inherit;
   }
 
   .postit-read {
     white-space: pre-wrap;
     word-break: break-word;
-    line-height: 1.4;
+    line-height: 1.48;
+  }
+
+  .work-card.kind-text_box {
+    border-radius: 8px;
+    border-color: rgba(255, 255, 255, 0.14);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+  }
+
+  .work-card.kind-text_box.light-card {
+    border-color: rgba(0, 0, 0, 0.14);
+  }
+
+  .work-card.kind-text_box.transparent-box {
+    border-color: transparent;
+    box-shadow: none;
+  }
+
+  .work-card.kind-text_box.transparent-box:hover {
+    border-color: rgba(255, 255, 255, 0.22);
+  }
+
+  .work-card.kind-text_box.transparent-box.selected,
+  .work-card.kind-text_box.transparent-box.editing {
+    border-color: rgba(255, 255, 255, 0.55);
+  }
+
+  .textbox-wrap {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    height: 100%;
+    padding: 8px 10px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .textbox-wrap.transparent {
+    background: transparent;
+  }
+
+  .textbox-editor {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    min-height: 36px;
+    padding: 0;
+    margin: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    resize: none;
+    line-height: 1.38;
+  }
+
+  .textbox-read {
+    width: 100%;
+    height: 100%;
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.38;
+    overflow: hidden;
+  }
+
+  .textbox-read.placeholder {
+    opacity: 0.45;
+    font-size: 13px !important;
   }
 
   .check-list {
@@ -3802,14 +4688,14 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
   }
 
   .check-list li {
     display: flex;
     align-items: center;
-    gap: 5px;
-    font-size: 12px;
+    gap: 7px;
+    font-size: 12.5px;
   }
 
   .check-list li.checked span {
@@ -3820,9 +4706,10 @@
   .check-text-input {
     flex: 1;
     min-width: 0;
-    height: 22px;
-    padding: 0 4px;
-    font-size: 11px;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: 6px;
+    font-size: 11.5px;
   }
 
   .inline-add {
@@ -3834,9 +4721,12 @@
   .inline-add input {
     flex: 1;
     min-width: 0;
-    height: 22px;
-    padding: 0 5px;
-    font-size: 11px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 6px;
+    background: #1a1b20;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    font-size: 11.5px;
   }
 
   .table-wrap {
@@ -3847,26 +4737,27 @@
   .table-wrap table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 11px;
+    font-size: 11.5px;
   }
 
   .table-wrap th,
   .table-wrap td {
-    border: 1px solid #3f3f46;
-    padding: 3px 4px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    padding: 4px 6px;
     text-align: left;
   }
 
   .table-wrap th {
-    background: rgba(255, 255, 255, 0.06);
+    background: rgba(255, 255, 255, 0.05);
     font-weight: 600;
   }
 
   .cell-input {
     width: 100%;
     min-width: 36px;
-    height: 20px;
-    padding: 0 3px;
+    height: 22px;
+    padding: 0 4px;
+    border-radius: 4px;
     font-size: 11px;
   }
 
@@ -3880,8 +4771,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
   }
 
@@ -3890,19 +4780,20 @@
     grid-template-columns: repeat(7, 1fr);
     gap: 2px;
     text-align: center;
-    font-size: 10px;
+    font-size: 10.5px;
     font-family: var(--font-mono);
   }
 
   .cal-wd {
     opacity: 0.55;
-    padding: 1px 0;
+    padding: 2px 0;
+    font-size: 10px;
   }
 
   .cal-day {
-    padding: 2px 0;
-    font-size: 10px;
-    border-radius: 3px;
+    padding: 3px 0;
+    font-size: 10.5px;
+    border-radius: 5px;
     border: 1px solid transparent;
     background: transparent;
     color: inherit;
@@ -3910,7 +4801,7 @@
 
   .cal-day.has-event {
     background: #ffffff;
-    color: #000000;
+    color: #18191e;
     font-weight: 700;
   }
 
@@ -3921,45 +4812,53 @@
   .cal-events {
     list-style: none;
     margin: 2px 0 0;
-    padding: 0;
+    padding: 6px 0 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    font-size: 11px;
+    gap: 4px;
+    font-size: 11.5px;
   }
 
   .cal-events li {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
   }
 
   .field-input {
     width: 100%;
-    height: 24px;
-    padding: 0 5px;
-    font-size: 11px;
+    height: 26px;
+    padding: 0 7px;
+    border-radius: 6px;
+    background: #1a1b20;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    font-size: 11.5px;
   }
 
   .link-url,
   .note-path {
     font-family: var(--font-mono);
     font-size: 11px;
-    opacity: 0.8;
+    color: #93c5fd;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .link-desc {
-    font-size: 11px;
-    opacity: 0.7;
+    font-size: 11.5px;
+    color: #a1a1aa;
   }
 
   .action-btn {
     margin-top: auto;
     align-self: flex-start;
+    padding: 4px 9px !important;
+    border-radius: 7px !important;
+    font-size: 11.5px !important;
+    font-family: var(--font-sans) !important;
   }
 
   .photo-frame {
@@ -3969,8 +4868,9 @@
     align-items: center;
     justify-content: center;
     overflow: hidden;
-    background: #0a0a0a;
-    border-radius: 3px;
+    background: #141519;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 7px;
   }
 
   .photo-frame img {
@@ -3981,7 +4881,7 @@
   }
 
   .photo-caption {
-    font-size: 11px;
+    font-size: 11.5px;
     opacity: 0.8;
     text-align: center;
     overflow: hidden;
@@ -3997,116 +4897,414 @@
   }
 
   .muted {
-    font-size: 11px;
-    opacity: 0.65;
+    font-size: 11.5px;
+    color: #9ca3af;
   }
 
   .mini-btn {
-    padding: 1px 5px;
-    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: #27282d;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #e4e4e7;
+    font-size: 10.5px;
     font-family: var(--font-mono);
     line-height: 1.4;
   }
 
-  .resize-handle {
-    position: absolute;
-    right: 0;
-    bottom: 0;
-    width: 12px;
-    height: 12px;
-    cursor: nwse-resize;
-    background: linear-gradient(135deg, transparent 50%, #ffffff 50%);
-    opacity: 0.8;
+  .mini-btn:hover {
+    background: #33353e;
+    border-color: rgba(255, 255, 255, 0.24);
+    color: #ffffff;
   }
 
-  .layer-drawer {
-    width: 268px;
+  .resize-handle {
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+    width: 11px;
+    height: 11px;
+    cursor: nwse-resize;
+    border-right: 2px solid rgba(255, 255, 255, 0.72);
+    border-bottom: 2px solid rgba(255, 255, 255, 0.72);
+    border-bottom-right-radius: 3px;
+  }
+
+  /* Floating Top-Left Mode / Status Toast */
+  .board-toast {
+    position: absolute;
+    top: 12px;
+    left: 14px;
+    z-index: 25;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    border-radius: 9px;
+    background: rgba(28, 29, 34, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.4);
+    backdrop-filter: blur(14px);
+    font-size: 11.5px;
+    color: #d4d4d8;
+    pointer-events: none;
+  }
+
+  .toast-p2p {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: #bbf7d0;
+  }
+
+  .toast-mode {
+    color: #ffffff;
+    font-weight: 500;
+  }
+
+  /* Zero-Collision Bottom Overlay Row: Creation Dock + Board HUD */
+  .work-bottom-bar {
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    bottom: 14px;
+    z-index: 28;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    pointer-events: none;
+  }
+
+  .work-bottom-spacer {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .work-dock {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px 5px;
+    border-radius: 12px;
+    background: rgba(28, 29, 34, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+    backdrop-filter: blur(18px);
     flex-shrink: 0;
-    border-left: 1px solid var(--border);
-    background: var(--bg-elevated);
+  }
+
+  .dock-btn {
+    height: 30px;
+    padding: 0 8px;
+    border-radius: 8px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: #d4d4d8;
+    font-size: 11.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+  }
+
+  .dock-btn svg {
+    width: 14px;
+    height: 14px;
+    color: #ffffff;
+    opacity: 0.88;
+  }
+
+  .dock-btn:hover,
+  .dock-btn.active {
+    background: #27282d;
+    border-color: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+  }
+
+  .dock-sep {
+    width: 1px;
+    height: 18px;
+    background: rgba(255, 255, 255, 0.1);
+    margin: 0 2px;
+  }
+
+  .work-hud-wrap {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .canvas-hud {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 6px;
+    border-radius: 10px;
+    background: rgba(28, 29, 34, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+    backdrop-filter: blur(14px);
+    font-size: 11.5px;
+    color: #d4d4d8;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .hud-mono {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 0 6px;
+    color: #d4d4d8;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .hud-btn {
+    height: 24px;
+    min-width: 24px;
+    padding: 0 6px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #d4d4d8;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+
+  .hud-btn:hover,
+  .hud-btn.active {
+    background: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+  }
+
+  .hud-sep {
+    width: 1px;
+    height: 14px;
+    background: rgba(255, 255, 255, 0.12);
+    margin: 0 2px;
+  }
+
+  .hints-popover {
+    position: absolute;
+    right: 16px;
+    bottom: 54px;
+    z-index: 45;
+    width: 274px;
+    padding: 10px 12px;
+    border-radius: 11px;
+    background: rgba(28, 29, 34, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 16px 38px rgba(0, 0, 0, 0.52);
+    backdrop-filter: blur(16px);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11.5px;
+  }
+
+  .hints-title {
+    font-weight: 600;
+    color: #ffffff;
+    margin-bottom: 2px;
+  }
+
+  .hint-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    color: #d4d4d8;
+  }
+
+  .hint-key {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: #27282d;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #ffffff;
+  }
+
+  /* Redesigned Layer Inspector Drawer */
+  .layer-drawer {
+    width: 278px;
+    flex-shrink: 0;
+    border-left: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(28, 29, 34, 0.96);
+    backdrop-filter: blur(18px);
     display: flex;
     flex-direction: column;
     overflow: hidden;
   }
 
   .drawer-head {
-    padding: 8px 10px;
-    border-bottom: 1px solid var(--border);
+    height: 44px;
+    padding: 0 12px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     display: flex;
     justify-content: space-between;
     align-items: center;
-    font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: 13px;
+    flex-shrink: 0;
+  }
+
+  .drawer-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .drawer-close {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #a1a1aa;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .drawer-close svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .drawer-close:hover {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
   }
 
   .drawer-empty {
     padding: 12px;
     font-size: 12px;
-    color: var(--text-muted);
+    color: #9ca3af;
     margin: 0;
   }
 
   .layer-list {
     list-style: none;
     margin: 0;
-    padding: 6px;
+    padding: 10px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 6px;
   }
 
   .layer-list li {
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 9px;
+    background: #25262b;
+    padding: 6px 8px;
     display: flex;
-    flex-direction: column;
-    gap: 4px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
   }
 
   .layer-list li.selected {
-    border-color: var(--text);
+    background: #2d2f38;
+    border-color: rgba(255, 255, 255, 0.28);
   }
 
   .layer-select {
-    width: 100%;
-    padding: 2px 4px;
+    flex: 1;
+    min-width: 0;
+    padding: 2px 0;
+    border: none;
+    background: transparent;
+    color: #f4f4f6;
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 7px;
     text-align: left;
-    font-size: 11px;
+    font-size: 12px;
+  }
+
+  .layer-select:hover {
+    background: transparent;
+    border-color: transparent;
   }
 
   .layer-name {
     flex: 1;
     min-width: 0;
+    font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .layer-z {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    color: var(--text-muted);
+  .layer-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
   }
 
-  .layer-actions {
-    display: flex;
-    gap: 3px;
-    justify-content: flex-end;
+  .layer-ico {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #9ca3af;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .layer-ico svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .layer-ico:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.1);
+    color: #ffffff;
+  }
+
+  .layer-ico.on {
+    color: #ffffff;
+  }
+
+  .layer-ico.danger:hover:not(:disabled) {
+    background: rgba(220, 38, 38, 0.24);
+    color: #fca5a5;
+  }
+
+  .layer-ico:disabled {
+    opacity: 0.3;
+    cursor: not-allowed;
   }
 
   .ctx-menu {
     position: fixed;
-    z-index: 50;
-    min-width: 196px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius);
-    padding: 4px;
+    z-index: 60;
+    min-width: 204px;
+    background: rgba(28, 29, 34, 0.97);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+    box-shadow: 0 16px 38px rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(16px);
+    padding: 5px;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -4115,20 +5313,23 @@
   .ctx-menu button {
     text-align: left;
     font-size: 12px;
-    padding: 5px 8px;
+    padding: 6px 9px;
+    border: none;
+    border-radius: 7px;
   }
 
   .ctx-sep {
     height: 1px;
-    background: var(--border);
-    margin: 2px 0;
+    background: rgba(255, 255, 255, 0.08);
+    margin: 3px 2px;
   }
 
   .ai-drawer {
-    width: 310px;
+    width: 304px;
     flex-shrink: 0;
-    border-left: 1px solid var(--border);
-    background: var(--bg-elevated);
+    border-left: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(28, 29, 34, 0.96);
+    backdrop-filter: blur(18px);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -4157,7 +5358,7 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 8px;
+    padding: 10px;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -4166,35 +5367,35 @@
   .ai-chips {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
     padding: 0 4px;
   }
 
   .ai-chips button {
     text-align: left;
-    padding: 5px 7px;
+    padding: 6px 8px;
   }
 
   .ai-bubble {
-    padding: 7px 9px;
-    border-radius: var(--radius);
+    padding: 8px 10px;
+    border-radius: 9px;
     font-size: 12px;
     line-height: 1.45;
-    border: 1px solid var(--border);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     user-select: text;
   }
 
   .ai-bubble.user {
-    background: var(--text);
-    color: var(--bg);
-    border-color: var(--text);
+    background: #2e3039;
+    color: #ffffff;
+    border-color: rgba(255, 255, 255, 0.16);
     align-self: flex-end;
     max-width: 90%;
   }
 
   .ai-bubble.assistant {
-    background: var(--bg);
-    color: var(--text);
+    background: #1b1c21;
+    color: #f4f4f6;
     align-self: flex-start;
     max-width: 96%;
   }
@@ -4214,15 +5415,15 @@
   .ai-action-pill {
     font-family: var(--font-mono);
     font-size: 10px;
-    padding: 2px 5px;
-    border: 1px solid var(--border-strong);
-    border-radius: 3px;
-    background: var(--bg-elevated);
+    padding: 2px 6px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 5px;
+    background: #25262b;
   }
 
   .ai-composer {
     padding: 8px;
-    border-top: 1px solid var(--border);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
     display: flex;
     gap: 6px;
     align-items: flex-end;
@@ -4233,13 +5434,17 @@
     min-width: 0;
     resize: none;
     font-size: 12px;
-    padding: 5px 6px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: #1a1b20;
+    border: 1px solid rgba(255, 255, 255, 0.12);
     font-family: inherit;
   }
 
   .ai-composer button {
-    padding: 6px 10px;
+    padding: 6px 11px;
+    border-radius: 8px;
     font-size: 12px;
-    font-family: var(--font-mono);
+    font-weight: 600;
   }
 </style>

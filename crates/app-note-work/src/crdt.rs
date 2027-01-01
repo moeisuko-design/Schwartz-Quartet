@@ -9,8 +9,8 @@ use thiserror::Error;
 
 use crate::schema::{
     CalendarEvent, ChecklistItem, DEFAULT_PAGE_HEIGHT, DEFAULT_PAGE_WIDTH, EntityId, InkStroke,
-    NOTE_SCHEMA_VERSION, NoteDocument, NoteImportMode, NotePage, PageBackground, PenKind,
-    WORK_BOARD_PAGE_ID, WORK_SCHEMA_VERSION, WorkConnector, WorkDocument, WorkObject,
+    NOTE_SCHEMA_VERSION, NoteDocument, NoteImportMode, NotePage, NoteTextItem, PageBackground,
+    PenKind, WORK_BOARD_PAGE_ID, WORK_SCHEMA_VERSION, WorkConnector, WorkDocument, WorkObject,
     WorkObjectKind, peer_tag_from_peer_id,
 };
 
@@ -72,6 +72,12 @@ impl NoteCrdt {
             .map_err(|e| CrdtError::Encode(e.to_string()))
     }
 
+    pub fn export_compacted_snapshot(&self) -> CrdtResult<Vec<u8>> {
+        self.doc
+            .export(ExportMode::shallow_snapshot(&self.doc.oplog_frontiers()))
+            .map_err(|e| CrdtError::Encode(e.to_string()))
+    }
+
     pub fn export_all_updates(&self) -> CrdtResult<Vec<u8>> {
         self.doc
             .export(ExportMode::all_updates())
@@ -120,6 +126,18 @@ impl NoteCrdt {
             write_stroke(&strokes, stroke);
         }
 
+        let texts = self.doc.get_map("texts");
+        for text_item in note.texts.values() {
+            write_note_text_diff(&texts, None, text_item);
+        }
+
+        self.doc.commit();
+    }
+
+    pub fn set_title(&self, title: &str, updated_at_ms: i64) {
+        let meta = self.doc.get_map("meta");
+        let _ = meta.insert("title", title);
+        let _ = meta.insert("updated_at_ms", updated_at_ms);
         self.doc.commit();
     }
 
@@ -164,6 +182,22 @@ impl NoteCrdt {
         for id in ids {
             let _ = strokes.delete(id);
         }
+        let meta = self.doc.get_map("meta");
+        let _ = meta.insert("updated_at_ms", updated_at_ms);
+        self.doc.commit();
+    }
+
+    pub fn upsert_text(&self, prev: Option<&NoteTextItem>, next: &NoteTextItem, updated_at_ms: i64) {
+        let texts = self.doc.get_map("texts");
+        write_note_text_diff(&texts, prev, next);
+        let meta = self.doc.get_map("meta");
+        let _ = meta.insert("updated_at_ms", updated_at_ms);
+        self.doc.commit();
+    }
+
+    pub fn remove_text(&self, id: &str, updated_at_ms: i64) {
+        let texts = self.doc.get_map("texts");
+        let _ = texts.delete(id);
         let meta = self.doc.get_map("meta");
         let _ = meta.insert("updated_at_ms", updated_at_ms);
         self.doc.commit();
@@ -226,6 +260,16 @@ impl NoteCrdt {
             }
         }
 
+        let mut texts = BTreeMap::new();
+        if let Some(texts_map) = get_child_map(&root, "texts") {
+            for (key, val) in texts_map.iter() {
+                if let LoroValue::Map(tm) = val {
+                    let item = read_note_text(key, tm);
+                    texts.insert(item.id.clone(), item);
+                }
+            }
+        }
+
         let peer_tag = self.peer_tag();
         let next_id = next_id_hint
             .max(max_seq_for_peer(
@@ -233,7 +277,8 @@ impl NoteCrdt {
                 pages
                     .iter()
                     .map(|p| p.id.as_str())
-                    .chain(strokes.keys().map(String::as_str)),
+                    .chain(strokes.keys().map(String::as_str))
+                    .chain(texts.keys().map(String::as_str)),
             ) + 1)
             .max(1);
 
@@ -246,6 +291,7 @@ impl NoteCrdt {
             pdf_original_name,
             pages,
             strokes,
+            texts,
             peer_tag,
             next_id,
         }
@@ -295,6 +341,12 @@ impl WorkCrdt {
     pub fn export_snapshot(&self) -> CrdtResult<Vec<u8>> {
         self.doc
             .export(ExportMode::Snapshot)
+            .map_err(|e| CrdtError::Encode(e.to_string()))
+    }
+
+    pub fn export_compacted_snapshot(&self) -> CrdtResult<Vec<u8>> {
+        self.doc
+            .export(ExportMode::shallow_snapshot(&self.doc.oplog_frontiers()))
             .map_err(|e| CrdtError::Encode(e.to_string()))
     }
 
@@ -715,6 +767,71 @@ fn read_stroke(key: &str, sm: &LoroMapValue) -> InkStroke {
     stroke
 }
 
+fn write_note_text_diff(
+    texts_map: &LoroMap,
+    prev: Option<&NoteTextItem>,
+    next: &NoteTextItem,
+) {
+    let Ok(tm) = texts_map.ensure_mergeable_map(&next.id) else {
+        return;
+    };
+    if prev.is_none() {
+        let _ = tm.insert("id", next.id.as_str());
+    }
+    if prev.is_none_or(|p| p.page_id != next.page_id) {
+        let _ = tm.insert("page_id", next.page_id.as_str());
+    }
+    if prev.is_none_or(|p| (p.x - next.x).abs() > f32::EPSILON) {
+        let _ = tm.insert("x", f64::from(next.x));
+    }
+    if prev.is_none_or(|p| (p.y - next.y).abs() > f32::EPSILON) {
+        let _ = tm.insert("y", f64::from(next.y));
+    }
+    if prev.is_none_or(|p| (p.width - next.width).abs() > f32::EPSILON) {
+        let _ = tm.insert("width", f64::from(next.width));
+    }
+    update_text_field(&tm, "text", prev.map(|p| p.text.as_str()), &next.text);
+    if prev.is_none_or(|p| p.color != next.color) {
+        let _ = tm.insert("color", next.color.as_str());
+    }
+    if prev.is_none_or(|p| (p.font_size - next.font_size).abs() > f32::EPSILON) {
+        let _ = tm.insert("font_size", f64::from(next.font_size));
+    }
+    if prev.is_none_or(|p| p.font_family != next.font_family) {
+        let _ = tm.insert("font_family", next.font_family.as_str());
+    }
+    if prev.is_none_or(|p| p.bold != next.bold) {
+        let _ = tm.insert("bold", next.bold);
+    }
+    if prev.is_none_or(|p| p.italic != next.italic) {
+        let _ = tm.insert("italic", next.italic);
+    }
+    if prev.is_none_or(|p| p.underline != next.underline) {
+        let _ = tm.insert("underline", next.underline);
+    }
+    if prev.is_none_or(|p| p.z_index != next.z_index) {
+        let _ = tm.insert("z_index", i64::from(next.z_index));
+    }
+}
+
+fn read_note_text(key: &str, tm: &LoroMapValue) -> NoteTextItem {
+    NoteTextItem {
+        id: map_str(tm, "id").unwrap_or_else(|| key.to_string()),
+        page_id: map_str(tm, "page_id").unwrap_or_else(|| "1".to_string()),
+        x: map_f32(tm, "x").unwrap_or(48.0),
+        y: map_f32(tm, "y").unwrap_or(48.0),
+        width: map_f32(tm, "width").unwrap_or(240.0),
+        text: map_str(tm, "text").unwrap_or_default(),
+        color: map_str(tm, "color").unwrap_or_else(|| "#000000".to_string()),
+        font_size: map_f32(tm, "font_size").unwrap_or(16.0).clamp(8.0, 96.0),
+        font_family: map_str(tm, "font_family").unwrap_or_else(|| "sans".to_string()),
+        bold: map_bool(tm, "bold").unwrap_or(false),
+        italic: map_bool(tm, "italic").unwrap_or(false),
+        underline: map_bool(tm, "underline").unwrap_or(false),
+        z_index: map_i64(tm, "z_index").unwrap_or(1) as i32,
+    }
+}
+
 fn write_connector(conns_map: &LoroMap, conn: &WorkConnector) {
     let Ok(cm) = conns_map.ensure_mergeable_map(&conn.id) else {
         return;
@@ -1063,6 +1180,61 @@ fn write_work_object_diff(objects_map: &LoroMap, prev: Option<&WorkObject>, next
                 let _ = om.insert("import_json", json);
             }
         }
+        WorkObjectKind::TextBox {
+            text,
+            color,
+            font_size,
+            font_family,
+            bold,
+            italic,
+            underline,
+            bg_color,
+        } => {
+            let prev_tb = match prev_kind {
+                Some(WorkObjectKind::TextBox {
+                    text,
+                    color,
+                    font_size,
+                    font_family,
+                    bold,
+                    italic,
+                    underline,
+                    bg_color,
+                }) => Some((
+                    text.as_str(),
+                    color.as_str(),
+                    *font_size,
+                    font_family.as_str(),
+                    *bold,
+                    *italic,
+                    *underline,
+                    bg_color.as_str(),
+                )),
+                _ => None,
+            };
+            update_text_field(&om, "text", prev_tb.map(|t| t.0), text);
+            if prev_tb.is_none_or(|t| t.1 != color.as_str()) {
+                let _ = om.insert("color", color.as_str());
+            }
+            if prev_tb.is_none_or(|t| t.2 != *font_size) {
+                let _ = om.insert("font_size", i64::from(*font_size));
+            }
+            if prev_tb.is_none_or(|t| t.3 != font_family.as_str()) {
+                let _ = om.insert("font_family", font_family.as_str());
+            }
+            if prev_tb.is_none_or(|t| t.4 != *bold) {
+                let _ = om.insert("bold", *bold);
+            }
+            if prev_tb.is_none_or(|t| t.5 != *italic) {
+                let _ = om.insert("italic", *italic);
+            }
+            if prev_tb.is_none_or(|t| t.6 != *underline) {
+                let _ = om.insert("underline", *underline);
+            }
+            if prev_tb.is_none_or(|t| t.7 != bg_color.as_str()) {
+                let _ = om.insert("bg_color", bg_color.as_str());
+            }
+        }
     }
 }
 
@@ -1207,6 +1379,16 @@ fn read_work_object(key: &str, om: &LoroMapValue) -> Option<WorkObject> {
                 });
             WorkObjectKind::NoteImport { note_title, import }
         }
+        "text_box" => WorkObjectKind::TextBox {
+            text: map_str(om, "text").unwrap_or_default(),
+            color: map_str(om, "color").unwrap_or_else(|| "#000000".to_string()),
+            font_size: map_i64(om, "font_size").unwrap_or(16).clamp(8, 96) as u16,
+            font_family: map_str(om, "font_family").unwrap_or_else(|| "sans".to_string()),
+            bold: map_bool(om, "bold").unwrap_or(false),
+            italic: map_bool(om, "italic").unwrap_or(false),
+            underline: map_bool(om, "underline").unwrap_or(false),
+            bg_color: map_str(om, "bg_color").unwrap_or_else(|| "#f8f9fb".to_string()),
+        },
         _ => return None,
     };
 

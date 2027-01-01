@@ -4,8 +4,9 @@ use app_core::{CoreCommand, Point2D, Rect2D};
 
 use crate::crdt::{CrdtResult, NoteCrdt, WorkCrdt};
 use crate::schema::{
-    EntityId, InkStroke, NoteDocument, NotePage, PageBackground, PenKind, WORK_BOARD_PAGE_ID,
-    WorkConnector, WorkDocument, WorkObject, WorkObjectKind,
+    EntityId, InkStroke, NoteDocument, NotePage, NoteTextItem, PageBackground, PenKind,
+    WORK_BOARD_PAGE_ID, WorkConnector, WorkDocument, WorkObject, WorkObjectKind,
+    clip_polyline_by_circle,
 };
 use crate::spatial::{EntityKind, SpatialIndex};
 
@@ -19,7 +20,30 @@ const MAX_UNDO_STEPS: usize = 100;
 enum NoteUndoOp {
     AddStroke(InkStroke),
     RemoveStrokes(Vec<InkStroke>),
+    ReplaceStrokes {
+        session_id: u64,
+        removed: Vec<InkStroke>,
+        added: Vec<InkStroke>,
+    },
     TranslateStrokes { ids: Vec<EntityId>, dx: f32, dy: f32 },
+    AddText(NoteTextItem),
+    UpdateText {
+        before: NoteTextItem,
+        after: NoteTextItem,
+    },
+    DeleteText(NoteTextItem),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NoteEraseOutcome {
+    pub removed_ids: Vec<EntityId>,
+    pub added_strokes: Vec<InkStroke>,
+}
+
+impl NoteEraseOutcome {
+    pub fn is_empty(&self) -> bool {
+        self.removed_ids.is_empty() && self.added_strokes.is_empty()
+    }
 }
 
 pub struct NoteEngine {
@@ -88,6 +112,10 @@ impl NoteEngine {
         self.crdt.export_snapshot()
     }
 
+    pub fn export_crdt_snapshot_compacted(&self) -> CrdtResult<Vec<u8>> {
+        self.crdt.export_compacted_snapshot()
+    }
+
     pub fn export_crdt_updates_since(&self, vv_bytes: &[u8]) -> CrdtResult<Vec<u8>> {
         self.crdt.export_updates_since(vv_bytes)
     }
@@ -108,6 +136,18 @@ impl NoteEngine {
         }
         self.dirty = true;
         Ok(())
+    }
+
+    pub fn set_title(&mut self, title: &str) -> bool {
+        let clean = title.trim();
+        if clean.is_empty() || self.doc.title == clean {
+            return false;
+        }
+        self.doc.title = clean.to_string();
+        self.doc.touch();
+        self.crdt.set_title(&self.doc.title, self.doc.updated_at_ms);
+        self.dirty = true;
+        true
     }
 
     pub fn add_page(&mut self, width: f32, height: f32, background: PageBackground) -> NotePage {
@@ -322,6 +362,176 @@ impl NoteEngine {
         self.doc.strokes.get(&id).cloned()
     }
 
+    /// Erases strokes along swept segment `from -> to` with eraser `radius` on `page_id`.
+    /// - When `partial == true`: Precision Vector Partial Eraser splits only the covered sub-segments
+    ///   inside the eraser circle, leaving untouched parts intact as crisp lossless vector strokes.
+    /// - When `partial == false`: Whole-Stroke Eraser removes entire strokes touched by the sweep.
+    /// - Passing a consistent non-zero `session_id` across pointermove ticks coalesces the entire
+    ///   eraser drag into ONE atomic `Ctrl+Z` Undo step!
+    pub fn erase_segment(
+        &mut self,
+        page_id: &str,
+        from: Point2D,
+        to: Point2D,
+        radius: f32,
+        partial: bool,
+        session_id: u64,
+    ) -> NoteEraseOutcome {
+        self.active_page_id = page_id.to_string();
+        let r = radius.max(0.5);
+        let candidate_ids = self
+            .spatial
+            .query_stroke_candidates_in_capsule_aabb(page_id, from, to, r);
+        if candidate_ids.is_empty() {
+            return NoteEraseOutcome::default();
+        }
+
+        // Sub-sample swept drag segment so fast mouse sweeps never tunnel through thin strokes
+        let drag_dist = (to.x - from.x).hypot(to.y - from.y);
+        let step_dist = (r * 0.5).max(1.0);
+        let steps = ((drag_dist / step_dist).ceil() as usize).clamp(1, 32);
+        let mut centers = Vec::with_capacity(steps + 1);
+        if drag_dist <= 0.1 {
+            centers.push(to);
+        } else {
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                centers.push(Point2D {
+                    x: from.x + (to.x - from.x) * t,
+                    y: from.y + (to.y - from.y) * t,
+                });
+            }
+        }
+
+        let mut removed_strokes: Vec<InkStroke> = Vec::new();
+        let mut removed_ids: Vec<EntityId> = Vec::new();
+        let mut added_strokes: Vec<InkStroke> = Vec::new();
+        let mut spatial_remove_keys: Vec<(EntityKind, EntityId)> = Vec::new();
+
+        for id in candidate_ids {
+            let Some(orig) = self.doc.strokes.get(&id).cloned() else {
+                continue;
+            };
+
+            if !partial {
+                let hit = centers.iter().any(|&c| orig.intersects_circle(c, r));
+                if !hit {
+                    continue;
+                }
+                self.selected_stroke_ids.remove(&id);
+                self.doc.strokes.remove(&id);
+                spatial_remove_keys.push((EntityKind::Stroke, id.clone()));
+                removed_ids.push(id);
+                removed_strokes.push(orig);
+                continue;
+            }
+
+            // Precision vector partial clipping against all swept circle centers
+            let eff_r = (r + orig.width * 0.15).max(0.5);
+            let mut pieces: Vec<Vec<app_core::StrokePoint>> = vec![orig.points.clone()];
+            let mut any_clipped = false;
+
+            for &c in &centers {
+                if pieces.is_empty() {
+                    break;
+                }
+                let mut next_pieces = Vec::with_capacity(pieces.len());
+                for piece in pieces {
+                    if let Some(split) = clip_polyline_by_circle(&piece, c, eff_r) {
+                        any_clipped = true;
+                        next_pieces.extend(split);
+                    } else {
+                        next_pieces.push(piece);
+                    }
+                }
+                pieces = next_pieces;
+            }
+
+            if !any_clipped {
+                continue;
+            }
+
+            self.selected_stroke_ids.remove(&id);
+            self.doc.strokes.remove(&id);
+            spatial_remove_keys.push((EntityKind::Stroke, id.clone()));
+            removed_ids.push(id);
+
+            for pts in pieces {
+                let new_id = self.doc.alloc_id();
+                let frag = InkStroke::from_points(
+                    new_id.clone(),
+                    orig.page_id.clone(),
+                    orig.pen,
+                    orig.color.clone(),
+                    orig.width,
+                    orig.opacity,
+                    orig.z_index,
+                    pts,
+                );
+                self.doc.strokes.insert(new_id, frag.clone());
+                added_strokes.push(frag);
+            }
+            removed_strokes.push(orig);
+        }
+
+        if removed_ids.is_empty() && added_strokes.is_empty() {
+            return NoteEraseOutcome::default();
+        }
+
+        self.spatial.remove_batch(&spatial_remove_keys);
+        if !added_strokes.is_empty() {
+            self.spatial.upsert_strokes_batch(added_strokes.iter());
+        }
+        self.doc.touch();
+        self.crdt
+            .remove_strokes(&removed_ids, self.doc.updated_at_ms);
+        if !added_strokes.is_empty() {
+            self.crdt
+                .upsert_strokes(added_strokes.iter(), self.doc.updated_at_ms);
+        }
+        self.push_or_coalesce_replace_undo(session_id, removed_strokes, added_strokes.clone());
+        self.dirty = true;
+
+        NoteEraseOutcome {
+            removed_ids,
+            added_strokes,
+        }
+    }
+
+    fn push_or_coalesce_replace_undo(
+        &mut self,
+        session_id: u64,
+        removed: Vec<InkStroke>,
+        added: Vec<InkStroke>,
+    ) {
+        if session_id != 0
+            && let Some(NoteUndoOp::ReplaceStrokes {
+                session_id: prev_sid,
+                removed: prev_removed,
+                added: prev_added,
+            }) = self.undo_stack.last_mut()
+            && *prev_sid == session_id
+        {
+            for rem in removed {
+                // If this removed stroke was a temporary fragment created earlier in the SAME drag,
+                // cancel it out of `prev_added` instead of polluting `prev_removed`!
+                if let Some(pos) = prev_added.iter().position(|s| s.id == rem.id) {
+                    prev_added.remove(pos);
+                } else {
+                    prev_removed.push(rem);
+                }
+            }
+            prev_added.extend(added);
+            self.redo_stack.clear();
+            return;
+        }
+        self.push_undo(NoteUndoOp::ReplaceStrokes {
+            session_id,
+            removed,
+            added,
+        });
+    }
+
     /// Erases strokes intersecting `(pos, radius)` on `page_id` and returns the erased stroke IDs.
     pub fn erase_at_returning_ids(
         &mut self,
@@ -329,33 +539,8 @@ impl NoteEngine {
         pos: Point2D,
         radius: f32,
     ) -> Vec<EntityId> {
-        self.active_page_id = page_id.to_string();
-        let hit_ids = self
-            .spatial
-            .query_eraser_strokes(page_id, pos, radius, &self.doc.strokes);
-        if hit_ids.is_empty() {
-            return Vec::new();
-        }
-        let mut removed = Vec::with_capacity(hit_ids.len());
-        let mut removed_ids = Vec::with_capacity(hit_ids.len());
-        let mut spatial_keys = Vec::with_capacity(hit_ids.len());
-        for id in hit_ids {
-            self.selected_stroke_ids.remove(&id);
-            if let Some(stroke) = self.doc.strokes.remove(&id) {
-                spatial_keys.push((EntityKind::Stroke, id.clone()));
-                removed_ids.push(id);
-                removed.push(stroke);
-            }
-        }
-        self.spatial.remove_batch(&spatial_keys);
-        if !removed.is_empty() {
-            self.doc.touch();
-            self.crdt
-                .remove_strokes(&removed_ids, self.doc.updated_at_ms);
-            self.push_undo(NoteUndoOp::RemoveStrokes(removed));
-            self.dirty = true;
-        }
-        removed_ids
+        self.erase_segment(page_id, pos, pos, radius, false, 0)
+            .removed_ids
     }
 
     /// Removes and returns all currently lasso-selected strokes (Circle-to-cut), undoable.
@@ -383,6 +568,68 @@ impl NoteEngine {
         removed
     }
 
+    pub fn upsert_text(&mut self, mut item: NoteTextItem) -> NoteTextItem {
+        item.font_size = item.font_size.clamp(8.0, 96.0);
+        item.width = item.width.clamp(60.0, 1200.0);
+        if item.color.trim().is_empty() {
+            item.color = "#000000".to_string();
+        }
+        if item.font_family.trim().is_empty() {
+            item.font_family = "sans".to_string();
+        }
+        if item.page_id.trim().is_empty() {
+            item.page_id = self.active_page_id.clone();
+        }
+
+        if item.id.trim().is_empty() || !self.doc.texts.contains_key(&item.id) {
+            if item.id.trim().is_empty() {
+                item.id = self.doc.alloc_id();
+            }
+            if item.z_index <= 0 {
+                item.z_index = self
+                    .doc
+                    .texts
+                    .values()
+                    .map(|t| t.z_index)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+            }
+            self.doc.touch();
+            self.crdt.upsert_text(None, &item, self.doc.updated_at_ms);
+            self.doc.texts.insert(item.id.clone(), item.clone());
+            self.push_undo(NoteUndoOp::AddText(item.clone()));
+            self.dirty = true;
+            return item;
+        }
+
+        let before = self.doc.texts[&item.id].clone();
+        if before == item {
+            return before;
+        }
+        self.doc.touch();
+        self.crdt
+            .upsert_text(Some(&before), &item, self.doc.updated_at_ms);
+        self.doc.texts.insert(item.id.clone(), item.clone());
+        self.push_undo(NoteUndoOp::UpdateText {
+            before,
+            after: item.clone(),
+        });
+        self.dirty = true;
+        item
+    }
+
+    pub fn delete_text(&mut self, id: &str) -> bool {
+        let Some(removed) = self.doc.texts.remove(id) else {
+            return false;
+        };
+        self.doc.touch();
+        self.crdt.remove_text(id, self.doc.updated_at_ms);
+        self.push_undo(NoteUndoOp::DeleteText(removed));
+        self.dirty = true;
+        true
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(op) = self.undo_stack.pop() else {
             return false;
@@ -404,9 +651,45 @@ impl NoteEngine {
                 self.crdt
                     .upsert_strokes(strokes.iter(), self.doc.updated_at_ms);
             }
+            NoteUndoOp::ReplaceStrokes { removed, added, .. } => {
+                let mut remove_keys = Vec::with_capacity(added.len());
+                let mut remove_ids = Vec::with_capacity(added.len());
+                for s in added {
+                    self.doc.strokes.remove(&s.id);
+                    self.selected_stroke_ids.remove(&s.id);
+                    remove_keys.push((EntityKind::Stroke, s.id.clone()));
+                    remove_ids.push(s.id.clone());
+                }
+                self.spatial.remove_batch(&remove_keys);
+                if !remove_ids.is_empty() {
+                    self.crdt
+                        .remove_strokes(&remove_ids, self.doc.updated_at_ms);
+                }
+                for s in removed {
+                    self.doc.strokes.insert(s.id.clone(), s.clone());
+                }
+                if !removed.is_empty() {
+                    self.spatial.upsert_strokes_batch(removed.iter());
+                    self.crdt
+                        .upsert_strokes(removed.iter(), self.doc.updated_at_ms);
+                }
+            }
             NoteUndoOp::TranslateStrokes { ids, dx, dy } => {
                 self.translate_strokes_raw(ids, -dx, -dy);
                 self.sync_strokes_to_crdt(ids);
+            }
+            NoteUndoOp::AddText(item) => {
+                self.doc.texts.remove(&item.id);
+                self.crdt.remove_text(&item.id, self.doc.updated_at_ms);
+            }
+            NoteUndoOp::UpdateText { before, after } => {
+                self.doc.texts.insert(before.id.clone(), before.clone());
+                self.crdt
+                    .upsert_text(Some(after), before, self.doc.updated_at_ms);
+            }
+            NoteUndoOp::DeleteText(item) => {
+                self.doc.texts.insert(item.id.clone(), item.clone());
+                self.crdt.upsert_text(None, item, self.doc.updated_at_ms);
             }
         }
         self.redo_stack.push(op);
@@ -437,9 +720,45 @@ impl NoteEngine {
                 self.spatial.remove_batch(&keys);
                 self.crdt.remove_strokes(&ids, self.doc.updated_at_ms);
             }
+            NoteUndoOp::ReplaceStrokes { removed, added, .. } => {
+                let mut remove_keys = Vec::with_capacity(removed.len());
+                let mut remove_ids = Vec::with_capacity(removed.len());
+                for s in removed {
+                    self.doc.strokes.remove(&s.id);
+                    self.selected_stroke_ids.remove(&s.id);
+                    remove_keys.push((EntityKind::Stroke, s.id.clone()));
+                    remove_ids.push(s.id.clone());
+                }
+                self.spatial.remove_batch(&remove_keys);
+                if !remove_ids.is_empty() {
+                    self.crdt
+                        .remove_strokes(&remove_ids, self.doc.updated_at_ms);
+                }
+                for s in added {
+                    self.doc.strokes.insert(s.id.clone(), s.clone());
+                }
+                if !added.is_empty() {
+                    self.spatial.upsert_strokes_batch(added.iter());
+                    self.crdt
+                        .upsert_strokes(added.iter(), self.doc.updated_at_ms);
+                }
+            }
             NoteUndoOp::TranslateStrokes { ids, dx, dy } => {
                 self.translate_strokes_raw(ids, *dx, *dy);
                 self.sync_strokes_to_crdt(ids);
+            }
+            NoteUndoOp::AddText(item) => {
+                self.doc.texts.insert(item.id.clone(), item.clone());
+                self.crdt.upsert_text(None, item, self.doc.updated_at_ms);
+            }
+            NoteUndoOp::UpdateText { before, after } => {
+                self.doc.texts.insert(after.id.clone(), after.clone());
+                self.crdt
+                    .upsert_text(Some(before), after, self.doc.updated_at_ms);
+            }
+            NoteUndoOp::DeleteText(item) => {
+                self.doc.texts.remove(&item.id);
+                self.crdt.remove_text(&item.id, self.doc.updated_at_ms);
             }
         }
         self.undo_stack.push(op);
@@ -566,6 +885,10 @@ impl WorkEngine {
 
     pub fn export_crdt_snapshot(&self) -> CrdtResult<Vec<u8>> {
         self.crdt.export_snapshot()
+    }
+
+    pub fn export_crdt_snapshot_compacted(&self) -> CrdtResult<Vec<u8>> {
+        self.crdt.export_compacted_snapshot()
     }
 
     pub fn export_crdt_updates_since(&self, vv_bytes: &[u8]) -> CrdtResult<Vec<u8>> {

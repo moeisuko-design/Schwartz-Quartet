@@ -8,11 +8,14 @@ import {
   type AiTestResult,
   type AngleMode,
   type AppSettings,
+  type BackgroundItem,
   type Bookmark,
   type BrowserBounds,
   type BrowserStateSnapshot,
   type CalcEvalOutput,
   type CalcStateSnapshot,
+  type CalendarPopupEvent,
+  type CookieDomainSummary,
   type DashboardSnapshot,
   type DownloadNotice,
   type EntityId,
@@ -23,6 +26,7 @@ import {
   type ModuleUsage,
   type NoteDeltaPatch,
   type NoteStateSnapshot,
+  type NoteTextItem,
   type P2pRoomSnapshot,
   type PageSection,
   type PenKind,
@@ -33,11 +37,17 @@ import {
   type RecentFile,
   type Rect2D,
   type RoomDocKind,
+  type SpotlightContextSnapshot,
+  type SpotlightDispatchPayload,
   type StrokePoint,
+  type TimerStateSnapshot,
+  type TranslateOutput,
   type WorkAgentChatOutput,
   type WorkDeltaPatch,
   type WorkObjectKind,
   type WorkStateSnapshot,
+  type WorkspaceFileItem,
+  type WorkspaceUnsavedStatus,
 } from "./types";
 
 export function isTauriRuntime(): boolean {
@@ -108,6 +118,64 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
   await invoke("save_settings", { settings });
 }
 
+export async function getSettings(): Promise<AppSettings> {
+  if (!isTauriRuntime()) return { ...DEFAULT_SETTINGS };
+  return invoke<AppSettings>("get_settings");
+}
+
+export async function onSettingsChanged(
+  handler: (settings: AppSettings) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<AppSettings>("settings:changed", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function listBackgrounds(): Promise<BackgroundItem[]> {
+  if (!isTauriRuntime()) {
+    return [
+      { file_name: "Ama Dablam.webp", title: "Ama Dablam", is_default: true, size_bytes: 0 },
+    ];
+  }
+  return invoke<BackgroundItem[]>("list_backgrounds");
+}
+
+export async function getBackgroundBytes(fileName: string): Promise<ArrayBuffer> {
+  if (!isTauriRuntime()) return new ArrayBuffer(0);
+  return invoke<ArrayBuffer>("get_background_bytes", { fileName });
+}
+
+export async function importCustomBackground(): Promise<BackgroundItem | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<BackgroundItem | null>("import_custom_background");
+}
+
+export async function deleteCustomBackground(fileName: string): Promise<BackgroundItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<BackgroundItem[]>("delete_custom_background", { fileName });
+}
+
+export async function openBackgroundFolder(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("open_background_folder");
+}
+
+export async function openAppRootFolder(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("open_app_root_folder");
+}
+
+export async function createDesktopShortcut(): Promise<string> {
+  if (!isTauriRuntime()) return "Desktop shortcuts require Windows desktop runtime.";
+  return invoke<string>("create_desktop_shortcut");
+}
+
+export async function browserSetOverlayObscured(obscured: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("browser_set_overlay_obscured", { obscured });
+}
+
 export async function onModulesChanged(
   handler: (usage: ModuleUsage[]) => void,
 ): Promise<UnlistenFn> {
@@ -174,6 +242,11 @@ export async function browserSetBounds(bounds: BrowserBounds): Promise<void> {
   await invoke("browser_set_bounds", { bounds });
 }
 
+export async function browserExitFullscreen(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("browser_exit_fullscreen");
+}
+
 export async function browserAction(
   tabId: number,
   action: "back" | "forward" | "reload" | "stop",
@@ -192,9 +265,110 @@ export async function browserClearHistory(): Promise<number> {
   return invoke<number>("browser_clear_history");
 }
 
+export async function browserListCookies(): Promise<CookieDomainSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CookieDomainSummary[]>("browser_list_cookies");
+}
+
 export async function browserClearCookies(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("browser_clear_cookies");
+}
+
+export async function openSpotlightPopup(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("open_spotlight_popup");
+}
+
+export async function toggleSpotlightPopup(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("toggle_spotlight_popup");
+}
+
+export async function spotlightGetContext(): Promise<SpotlightContextSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      target_window: "main",
+      tabs: [],
+      active_tab_id: null,
+      files: [],
+      bookmarks: [],
+      history: [],
+      settings: { ...DEFAULT_SETTINGS },
+    };
+  }
+  return invoke<SpotlightContextSnapshot>("spotlight_get_context");
+}
+
+export async function spotlightDispatch(payload: SpotlightDispatchPayload): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("spotlight_dispatch", { payload });
+}
+
+export async function onSpotlightAction(
+  handler: (payload: SpotlightDispatchPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<SpotlightDispatchPayload>("spotlight:action", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function onSpotlightRefresh(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen("spotlight:refresh", () => {
+    handler();
+  });
+}
+
+export async function workspaceListFiles(): Promise<WorkspaceFileItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<WorkspaceFileItem[]>("workspace_list_files");
+}
+
+export async function workspaceTogglePin(path: string): Promise<WorkspaceFileItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<WorkspaceFileItem[]>("workspace_toggle_pin", { path });
+}
+
+export async function workspaceRenameFile(
+  path: string,
+  newName: string,
+): Promise<WorkspaceFileItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<WorkspaceFileItem[]>("workspace_rename_file", { path, newName });
+}
+
+export async function workspaceDeleteFiles(paths: string[]): Promise<WorkspaceFileItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<WorkspaceFileItem[]>("workspace_delete_files", { paths });
+}
+
+export async function workspaceImportFile(): Promise<WorkspaceFileItem | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<WorkspaceFileItem | null>("workspace_import_file");
+}
+
+export async function workspaceOpenSaveFolder(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("workspace_open_save_folder");
+}
+
+export async function workspaceHasUnsaved(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("workspace_has_unsaved");
+}
+
+export async function workspaceUnsavedStatus(): Promise<WorkspaceUnsavedStatus> {
+  if (!isTauriRuntime()) {
+    return { note_dirty: false, note_title: "", work_dirty: false, work_title: "" };
+  }
+  return invoke<WorkspaceUnsavedStatus>("workspace_unsaved_status");
+}
+
+export async function revealFileInFolder(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("reveal_file_in_folder", { path });
 }
 
 export async function browserReaderOutline(tabId: number): Promise<ReaderOutlineResponse> {
@@ -249,7 +423,9 @@ export type BrowserShortcut =
   | "tab_7"
   | "tab_8"
   | "tab_last"
-  | "toggle_calc";
+  | "toggle_calc"
+  | "toggle_translate"
+  | "open_spotlight";
 
 export async function onBrowserShortcut(
   handler: (action: BrowserShortcut) => void,
@@ -271,7 +447,7 @@ const EMPTY_CALC_STATE: CalcStateSnapshot = {
 
 export async function openCalculatorPopup(): Promise<void> {
   if (!isTauriRuntime()) {
-    window.open("?popup=calc", "meitnerium-calc", "width=356,height=548");
+    window.open("?popup=calc", "sq-calc", "width=356,height=548");
     return;
   }
   await invoke("open_calculator_popup");
@@ -279,10 +455,232 @@ export async function openCalculatorPopup(): Promise<void> {
 
 export async function toggleCalculatorPopup(): Promise<boolean> {
   if (!isTauriRuntime()) {
-    window.open("?popup=calc", "meitnerium-calc", "width=356,height=548");
+    window.open("?popup=calc", "sq-calc", "width=356,height=548");
     return true;
   }
   return invoke<boolean>("toggle_calculator_popup");
+}
+
+export async function openTranslatePopup(): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open("?popup=translate", "sq-translate", "width=436,height=470");
+    return;
+  }
+  await invoke("open_translate_popup");
+}
+
+export async function toggleTranslatePopup(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    window.open("?popup=translate", "sq-translate", "width=436,height=470");
+    return true;
+  }
+  return invoke<boolean>("toggle_translate_popup");
+}
+
+export async function translateText(
+  sourceLang: string,
+  targetLang: string,
+  text: string,
+): Promise<TranslateOutput> {
+  if (!isTauriRuntime()) {
+    return {
+      translated_text: text,
+      detected_source_lang: sourceLang,
+      target_lang: targetLang,
+      provider: "Mock",
+      from_cache: false,
+    };
+  }
+  return invoke<TranslateOutput>("translate_text", { sourceLang, targetLang, text });
+}
+
+export async function translateSendToWork(
+  sourceText: string,
+  translatedText: string,
+  sourceLang: string,
+  targetLang: string,
+): Promise<PendingWorkNote> {
+  if (!isTauriRuntime()) {
+    return {
+      title: `Translate (${sourceLang} → ${targetLang})`,
+      source_url: "https://translate.google.com/",
+      content: translatedText,
+    };
+  }
+  return invoke<PendingWorkNote>("translate_send_to_work", {
+    sourceText,
+    translatedText,
+    sourceLang,
+    targetLang,
+  });
+}
+
+export async function translateOpenWeb(
+  sourceLang: string,
+  targetLang: string,
+  text: string,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(
+      `https://translate.google.com/?sl=${encodeURIComponent(sourceLang)}&tl=${encodeURIComponent(targetLang)}&text=${encodeURIComponent(text)}&op=translate`,
+      "_blank",
+    );
+    return;
+  }
+  await invoke("translate_open_web", { sourceLang, targetLang, text });
+}
+
+export async function onTranslateOpenWeb(
+  handler: (url: string) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<string>("translate:open-web", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function openCalendarPopup(): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open("?popup=calendar", "sq-calendar", "width=388,height=536");
+    return;
+  }
+  await invoke("open_calendar_popup");
+}
+
+export async function toggleCalendarPopup(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    window.open("?popup=calendar", "sq-calendar", "width=388,height=536");
+    return true;
+  }
+  return invoke<boolean>("toggle_calendar_popup");
+}
+
+export async function calendarListEvents(): Promise<CalendarPopupEvent[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CalendarPopupEvent[]>("calendar_list_events");
+}
+
+export async function calendarUpsertEvent(
+  event: CalendarPopupEvent,
+): Promise<CalendarPopupEvent[]> {
+  if (!isTauriRuntime()) return [event];
+  return invoke<CalendarPopupEvent[]>("calendar_upsert_event", { event });
+}
+
+export async function calendarDeleteEvent(id: string): Promise<CalendarPopupEvent[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CalendarPopupEvent[]>("calendar_delete_event", { id });
+}
+
+export async function calendarSendToWork(
+  event: CalendarPopupEvent,
+): Promise<PendingWorkNote> {
+  if (!isTauriRuntime()) {
+    return {
+      title: `Calendar · ${event.date}`,
+      source_url: "https://calendar.google.com/calendar/u/0/r",
+      content: event.title,
+    };
+  }
+  return invoke<PendingWorkNote>("calendar_send_to_work", { event });
+}
+
+export async function calendarOpenWeb(
+  date: string | null = null,
+  event: CalendarPopupEvent | null = null,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open("https://calendar.google.com/calendar/u/0/r", "_blank");
+    return;
+  }
+  await invoke("calendar_open_web", { date, event });
+}
+
+export async function onCalendarChanged(
+  handler: (events: CalendarPopupEvent[]) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<CalendarPopupEvent[]>("calendar:changed", (event) => {
+    handler(event.payload);
+  });
+}
+
+const DEFAULT_TIMER_STATE: TimerStateSnapshot = {
+  duration_ms: 25 * 60 * 1000,
+  remaining_ms: 25 * 60 * 1000,
+  end_at_ms: null,
+  status: "idle",
+  label: "Timer",
+};
+
+export async function openTimerPopup(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("open_timer_popup");
+}
+
+export async function toggleTimerPopup(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("toggle_timer_popup");
+}
+
+export async function timerGetState(): Promise<TimerStateSnapshot> {
+  if (!isTauriRuntime()) return { ...DEFAULT_TIMER_STATE };
+  return invoke<TimerStateSnapshot>("timer_get_state");
+}
+
+export async function timerSetDuration(
+  durationMs: number,
+  label: string | null = null,
+): Promise<TimerStateSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      ...DEFAULT_TIMER_STATE,
+      duration_ms: durationMs,
+      remaining_ms: durationMs,
+      label: label ?? "Timer",
+    };
+  }
+  return invoke<TimerStateSnapshot>("timer_set_duration", { durationMs, label });
+}
+
+export async function timerStart(
+  durationMs: number,
+  label: string | null = null,
+): Promise<TimerStateSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      duration_ms: durationMs,
+      remaining_ms: durationMs,
+      end_at_ms: Date.now() + durationMs,
+      status: "running",
+      label: label ?? "Timer",
+    };
+  }
+  return invoke<TimerStateSnapshot>("timer_start", { durationMs, label });
+}
+
+export async function timerPause(): Promise<TimerStateSnapshot> {
+  if (!isTauriRuntime()) return { ...DEFAULT_TIMER_STATE, status: "paused" };
+  return invoke<TimerStateSnapshot>("timer_pause");
+}
+
+export async function timerResume(): Promise<TimerStateSnapshot> {
+  if (!isTauriRuntime()) return { ...DEFAULT_TIMER_STATE, status: "running" };
+  return invoke<TimerStateSnapshot>("timer_resume");
+}
+
+export async function timerCancel(): Promise<TimerStateSnapshot> {
+  if (!isTauriRuntime()) return { ...DEFAULT_TIMER_STATE };
+  return invoke<TimerStateSnapshot>("timer_cancel");
+}
+
+export async function onTimerStateChanged(
+  handler: (snapshot: TimerStateSnapshot) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<TimerStateSnapshot>("timer:state-changed", (event) => {
+    handler(event.payload);
+  });
 }
 
 export async function calcGetState(): Promise<CalcStateSnapshot> {
@@ -345,6 +743,7 @@ const EMPTY_NOTE_STATE: NoteStateSnapshot = {
   pdf_original_name: null,
   pages: [{ id: "1", width: 595, height: 842, background: { type: "ruled", spacing: 28 } }],
   strokes: [],
+  texts: [],
   selected_stroke_ids: [],
   selection_bounds: null,
   active_pen: "ballpoint",
@@ -361,6 +760,8 @@ const EMPTY_NOTE_DELTA: NoteDeltaPatch = {
   can_redo: false,
   upserted_strokes: [],
   removed_stroke_ids: [],
+  upserted_texts: [],
+  removed_text_ids: [],
   added_pages: [],
   selected_stroke_ids: null,
   selection_bounds: undefined,
@@ -401,11 +802,9 @@ export async function noteSetTool(
   pen: PenKind,
   color: string,
   width: number,
-): Promise<NoteStateSnapshot> {
-  if (!isTauriRuntime()) {
-    return { ...EMPTY_NOTE_STATE, active_pen: pen, active_color: color, active_width: width };
-  }
-  return invoke<NoteStateSnapshot>("note_set_tool", { pen, color, width });
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("note_set_tool", { pen, color, width });
 }
 
 export async function noteCommitStroke(
@@ -421,9 +820,22 @@ export async function noteEraseAt(
   x: number,
   y: number,
   radius: number,
+  fromX?: number,
+  fromY?: number,
+  partial: boolean = true,
+  sessionId: number = 0,
 ): Promise<NoteDeltaPatch | null> {
   if (!isTauriRuntime()) return null;
-  return invoke<NoteDeltaPatch | null>("note_erase_at", { pageId, x, y, radius });
+  return invoke<NoteDeltaPatch | null>("note_erase_at", {
+    pageId,
+    x,
+    y,
+    radius,
+    fromX: fromX ?? x,
+    fromY: fromY ?? y,
+    partial,
+    sessionId,
+  });
 }
 
 export async function noteLassoSelect(
@@ -468,9 +880,21 @@ export async function noteRenderPdfPage(
   return invoke<ArrayBuffer>("note_render_pdf_page", { docGeneration, pageIndex, widthPx });
 }
 
-export async function noteExportPdf(): Promise<string | null> {
+export async function noteUpsertText(item: NoteTextItem): Promise<NoteDeltaPatch> {
+  if (!isTauriRuntime()) return { ...EMPTY_NOTE_DELTA, upserted_texts: [item] };
+  return invoke<NoteDeltaPatch>("note_upsert_text", { item });
+}
+
+export async function noteDeleteText(id: EntityId): Promise<NoteDeltaPatch> {
+  if (!isTauriRuntime()) return { ...EMPTY_NOTE_DELTA, removed_text_ids: [id] };
+  return invoke<NoteDeltaPatch>("note_delete_text", { id });
+}
+
+export async function noteExportPdf(
+  textOverlays: Record<string, string> | null = null,
+): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  return invoke<string | null>("note_export_pdf");
+  return invoke<string | null>("note_export_pdf", { textOverlays });
 }
 
 export async function onNoteStatus(handler: (status: string) => void): Promise<UnlistenFn> {

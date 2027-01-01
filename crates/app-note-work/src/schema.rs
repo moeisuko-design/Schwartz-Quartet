@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use app_core::{Point2D, Rect2D, StrokePoint};
@@ -88,7 +90,7 @@ where
     deserializer.deserialize_seq(VecVisitor)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PenKind {
     #[default]
@@ -213,13 +215,49 @@ impl InkStroke {
             max_x = max_x.max(pt.x);
             max_y = max_y.max(pt.y);
         }
-        let pad = self.width * 0.5;
-        self.bbox = Rect2D {
-            x: min_x - pad,
-            y: min_y - pad,
-            width: (max_x - min_x) + self.width,
-            height: (max_y - min_y) + self.width,
+        // Fountain pen downstrokes can swell up to ~2.2x base width; pad bbox accordingly
+        let half_pad = if self.pen == PenKind::Fountain {
+            self.width * 1.15
+        } else {
+            self.width * 0.5
         };
+        self.bbox = Rect2D {
+            x: min_x - half_pad,
+            y: min_y - half_pad,
+            width: (max_x - min_x) + half_pad * 2.0,
+            height: (max_y - min_y) + half_pad * 2.0,
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_points(
+        id: impl Into<EntityId>,
+        page_id: impl Into<EntityId>,
+        pen: PenKind,
+        color: impl Into<String>,
+        width: f32,
+        opacity: f32,
+        z_index: i32,
+        points: Vec<StrokePoint>,
+    ) -> Self {
+        let mut stroke = Self {
+            id: id.into(),
+            page_id: page_id.into(),
+            pen,
+            color: color.into(),
+            width: width.max(0.5),
+            opacity,
+            z_index,
+            points,
+            bbox: Rect2D {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+        };
+        stroke.recompute_bbox();
+        stroke
     }
 
     pub fn translate(&mut self, dx: f32, dy: f32) {
@@ -236,7 +274,12 @@ impl InkStroke {
         if self.points.is_empty() {
             return false;
         }
-        let hit_r = radius + self.width * 0.5;
+        let half_w = if self.pen == PenKind::Fountain {
+            self.width * 0.85
+        } else {
+            self.width * 0.5
+        };
+        let hit_r = radius + half_w;
         let hit_r_sq = hit_r * hit_r;
 
         if self.points.len() == 1 {
@@ -260,6 +303,14 @@ impl InkStroke {
         false
     }
 
+    /// Precision partial vector clipping: removes only the sub-segments of this stroke inside
+    /// `(center, radius)` (interpolating exact boundary intersection points).
+    /// Returns `None` if untouched, or `Some(pieces)` with 0..N surviving vector fragments.
+    pub fn clip_by_circle(&self, center: Point2D, radius: f32) -> Option<Vec<Vec<StrokePoint>>> {
+        let eff_r = (radius + self.width * 0.15).max(0.5);
+        clip_polyline_by_circle(&self.points, center, eff_r)
+    }
+
     /// Returns `true` if at least half of this stroke's points lie inside the lasso polygon.
     pub fn selected_by_lasso(&self, polygon: &[Point2D]) -> bool {
         if self.points.is_empty() || polygon.len() < 3 {
@@ -271,6 +322,32 @@ impl InkStroke {
             .filter(|pt| point_in_polygon(Point2D { x: pt.x, y: pt.y }, polygon))
             .count();
         inside_count * 2 >= self.points.len()
+    }
+
+    /// Zero-allocation content fingerprint used for incremental CRDT diffing.
+    pub fn content_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.id.hash(&mut h);
+        self.page_id.hash(&mut h);
+        self.pen.hash(&mut h);
+        self.color.hash(&mut h);
+        self.width.to_bits().hash(&mut h);
+        self.opacity.to_bits().hash(&mut h);
+        self.z_index.hash(&mut h);
+        self.bbox.x.to_bits().hash(&mut h);
+        self.bbox.y.to_bits().hash(&mut h);
+        self.bbox.width.to_bits().hash(&mut h);
+        self.bbox.height.to_bits().hash(&mut h);
+        self.points.len().hash(&mut h);
+        for pt in &self.points {
+            pt.x.to_bits().hash(&mut h);
+            pt.y.to_bits().hash(&mut h);
+            pt.pressure.to_bits().hash(&mut h);
+            pt.tilt_x.to_bits().hash(&mut h);
+            pt.tilt_y.to_bits().hash(&mut h);
+            pt.timestamp_ms.hash(&mut h);
+        }
+        h.finish()
     }
 }
 
@@ -305,6 +382,46 @@ impl Default for NotePage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoteTextItem {
+    #[serde(deserialize_with = "de_entity_id")]
+    pub id: EntityId,
+    #[serde(deserialize_with = "de_entity_id")]
+    pub page_id: EntityId,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub text: String,
+    pub color: String,
+    pub font_size: f32,
+    pub font_family: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub z_index: i32,
+}
+
+impl Default for NoteTextItem {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            page_id: "1".to_string(),
+            x: 48.0,
+            y: 48.0,
+            width: 240.0,
+            text: String::new(),
+            color: "#000000".to_string(),
+            font_size: 16.0,
+            font_family: "sans".to_string(),
+            bold: false,
+            italic: false,
+            underline: false,
+            z_index: 1,
+        }
+    }
+}
+
 /// Portable `.note` document manifest (stored alongside `crdt.loro` and optional
 /// embedded `document.pdf` inside the `.note` ZIP archive).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -319,6 +436,9 @@ pub struct NoteDocument {
     pub pages: Vec<NotePage>,
     /// Keyed by CRDT-safe `stroke.id` (`"{peer_hex}:{seq}"`).
     pub strokes: BTreeMap<EntityId, InkStroke>,
+    /// Free-standing typed text items placed on `.note` pages (keyed by CRDT-safe id).
+    #[serde(default)]
+    pub texts: BTreeMap<EntityId, NoteTextItem>,
     pub peer_tag: String,
     pub next_id: u64,
 }
@@ -348,6 +468,7 @@ impl NoteDocument {
                 background,
             }],
             strokes: BTreeMap::new(),
+            texts: BTreeMap::new(),
             peer_tag,
             next_id: 2,
         }
@@ -387,6 +508,7 @@ impl NoteDocument {
             pdf_original_name: Some(pdf_original_name.into()),
             pages,
             strokes: BTreeMap::new(),
+            texts: BTreeMap::new(),
             peer_tag,
             next_id,
         }
@@ -424,7 +546,7 @@ impl NoteDocument {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChecklistItem {
     #[serde(deserialize_with = "de_entity_id")]
     pub id: EntityId,
@@ -432,7 +554,7 @@ pub struct ChecklistItem {
     pub checked: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CalendarEvent {
     #[serde(deserialize_with = "de_entity_id")]
     pub id: EntityId,
@@ -441,7 +563,7 @@ pub struct CalendarEvent {
 }
 
 /// How a `.note` file is imported into a `.work` board (per spec: either path link or snapshot image).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum NoteImportMode {
     PathRef {
@@ -454,7 +576,7 @@ pub enum NoteImportMode {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkObjectKind {
     PostIt {
@@ -496,6 +618,16 @@ pub enum WorkObjectKind {
         note_title: String,
         import: NoteImportMode,
     },
+    TextBox {
+        text: String,
+        color: String,
+        font_size: u16,
+        font_family: String,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        bg_color: String,
+    },
 }
 
 impl WorkObjectKind {
@@ -509,6 +641,7 @@ impl WorkObjectKind {
             Self::Photo { .. } => "photo",
             Self::Folder { .. } => "folder",
             Self::NoteImport { .. } => "note_import",
+            Self::TextBox { .. } => "text_box",
         }
     }
 }
@@ -524,7 +657,24 @@ pub struct WorkObject {
     pub kind: WorkObjectKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl WorkObject {
+    /// Zero-allocation content fingerprint used for incremental CRDT diffing.
+    pub fn content_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.id.hash(&mut h);
+        self.rect.x.to_bits().hash(&mut h);
+        self.rect.y.to_bits().hash(&mut h);
+        self.rect.width.to_bits().hash(&mut h);
+        self.rect.height.to_bits().hash(&mut h);
+        self.z_index.hash(&mut h);
+        self.locked.hash(&mut h);
+        self.visible.hash(&mut h);
+        self.kind.hash(&mut h);
+        h.finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkConnector {
     #[serde(deserialize_with = "de_entity_id")]
     pub id: EntityId,
@@ -534,6 +684,15 @@ pub struct WorkConnector {
     pub to_object_id: EntityId,
     pub label: String,
     pub color: String,
+}
+
+impl WorkConnector {
+    /// Zero-allocation content fingerprint used for incremental CRDT diffing.
+    pub fn content_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.hash(&mut h);
+        h.finish()
+    }
 }
 
 /// Infinite grid sandbox document (`.work`).
@@ -705,6 +864,194 @@ pub fn point_in_polygon(p: Point2D, polygon: &[Point2D]) -> bool {
         j = i;
     }
     inside
+}
+
+/// Computes per-segment widths (length = `points.len().saturating_sub(1)`) for an authentic
+/// directional Fountain Pen:
+/// - Upstrokes & horizontal strokes stay at `base_width` (`1.0x`)
+/// - Downstrokes smoothly swell up to ~`2.15x` `base_width` based on downward travel direction
+/// - Real stylus pressure (when varying away from mouse defaults) adds gentle organic shading
+/// - Distance-weighted exponential smoothing keeps turns and curves silky smooth
+pub fn fountain_segment_widths(points: &[StrokePoint], base_width: f32) -> Vec<f32> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    let base = base_width.max(0.5);
+    let mut widths = Vec::with_capacity(points.len() - 1);
+    let mut prev_w = base;
+
+    for pair in points.windows(2) {
+        let dx = pair[1].x - pair[0].x;
+        let dy = pair[1].y - pair[0].y;
+        let dist = dx.hypot(dy);
+        let down = if dist > 0.05 {
+            (dy / dist).max(0.0)
+        } else {
+            0.0
+        };
+        let p = pair[1].pressure;
+        let pressure_factor = if p > 0.0 && (p - 0.5).abs() > 0.04 && (p - 0.6).abs() > 0.04 {
+            (0.7 + p * 0.6).clamp(0.75, 1.3)
+        } else {
+            1.0
+        };
+        let target = (base * (1.0 + 1.15 * down.powf(1.15)) * pressure_factor).max(0.5);
+        let alpha = (1.0 - (-dist / 5.5).exp()).clamp(0.14, 0.58);
+        let cur_w = prev_w + (target - prev_w) * alpha;
+        widths.push(cur_w);
+        prev_w = cur_w;
+    }
+    widths
+}
+
+/// Exact circle-vs-polyline clipper used by the Precision Partial Vector Eraser.
+/// Returns `None` if `pts` does not enter `(center, radius)`.
+/// Otherwise returns `Some(fragments)` where degenerate micro-slivers are discarded.
+pub fn clip_polyline_by_circle(
+    pts: &[StrokePoint],
+    center: Point2D,
+    radius: f32,
+) -> Option<Vec<Vec<StrokePoint>>> {
+    if pts.is_empty() {
+        return None;
+    }
+    let r = radius.max(0.5);
+    let r_sq = r * r;
+
+    // Fast AABB rejection before per-segment quadratic math
+    let mut min_x = pts[0].x;
+    let mut max_x = pts[0].x;
+    let mut min_y = pts[0].y;
+    let mut max_y = pts[0].y;
+    for p in &pts[1..] {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    if center.x + r < min_x || center.x - r > max_x || center.y + r < min_y || center.y - r > max_y
+    {
+        return None;
+    }
+
+    if pts.len() == 1 {
+        let p = pts[0];
+        return if dist_sq(center, Point2D { x: p.x, y: p.y }) <= r_sq {
+            Some(Vec::new())
+        } else {
+            None
+        };
+    }
+
+    let mut changed = false;
+    let mut fragments: Vec<Vec<StrokePoint>> = Vec::new();
+    let mut current: Vec<StrokePoint> = Vec::new();
+
+    for pair in pts.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let fx = a.x - center.x;
+        let fy = a.y - center.y;
+        let qa = dx * dx + dy * dy;
+
+        if qa <= 1e-8 {
+            if fx * fx + fy * fy <= r_sq {
+                changed = true;
+                flush_fragment(&mut fragments, &mut current);
+            } else {
+                push_dedup(&mut current, a);
+                push_dedup(&mut current, b);
+            }
+            continue;
+        }
+
+        let qb = 2.0 * (fx * dx + fy * dy);
+        let qc = (fx * fx + fy * fy) - r_sq;
+        let disc = qb * qb - 4.0 * qa * qc;
+
+        if disc <= 0.0 {
+            push_dedup(&mut current, a);
+            push_dedup(&mut current, b);
+            continue;
+        }
+
+        let sqrt_disc = disc.sqrt();
+        let inv_2a = 0.5 / qa;
+        let t0 = (-qb - sqrt_disc) * inv_2a;
+        let t1 = (-qb + sqrt_disc) * inv_2a;
+        let u0 = t0.max(0.0);
+        let u1 = t1.min(1.0);
+
+        if u1 <= 0.0 || u0 >= 1.0 || (u1 - u0) <= 1e-5 {
+            push_dedup(&mut current, a);
+            push_dedup(&mut current, b);
+            continue;
+        }
+
+        changed = true;
+
+        if u0 > 1e-4 {
+            push_dedup(&mut current, a);
+            push_dedup(&mut current, lerp_stroke_point(a, b, u0));
+        }
+        flush_fragment(&mut fragments, &mut current);
+
+        if u1 < 1.0 - 1e-4 {
+            push_dedup(&mut current, lerp_stroke_point(a, b, u1));
+            push_dedup(&mut current, b);
+        }
+    }
+
+    flush_fragment(&mut fragments, &mut current);
+
+    if !changed {
+        return None;
+    }
+
+    // Discard sub-pixel degenerate slivers so repeated erasing never fragments strokes into dust
+    fragments.retain(|frag| polyline_arc_length(frag) >= 0.75);
+    Some(fragments)
+}
+
+fn lerp_stroke_point(a: StrokePoint, b: StrokePoint, t: f32) -> StrokePoint {
+    let dt = (b.timestamp_ms as f64) - (a.timestamp_ms as f64);
+    let ts = ((a.timestamp_ms as f64) + dt * f64::from(t)).max(0.0).round() as u64;
+    StrokePoint {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        pressure: a.pressure + (b.pressure - a.pressure) * t,
+        tilt_x: a.tilt_x + (b.tilt_x - a.tilt_x) * t,
+        tilt_y: a.tilt_y + (b.tilt_y - a.tilt_y) * t,
+        timestamp_ms: ts,
+    }
+}
+
+fn push_dedup(buf: &mut Vec<StrokePoint>, pt: StrokePoint) {
+    if let Some(last) = buf.last()
+        && (last.x - pt.x).hypot(last.y - pt.y) < 0.05
+    {
+        return;
+    }
+    buf.push(pt);
+}
+
+fn flush_fragment(out: &mut Vec<Vec<StrokePoint>>, cur: &mut Vec<StrokePoint>) {
+    if cur.len() >= 2 {
+        out.push(std::mem::take(cur));
+    } else {
+        cur.clear();
+    }
+}
+
+fn polyline_arc_length(pts: &[StrokePoint]) -> f32 {
+    if pts.len() < 2 {
+        return 0.0;
+    }
+    pts.windows(2)
+        .map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y))
+        .sum()
 }
 
 pub(crate) fn unix_now_ms() -> i64 {

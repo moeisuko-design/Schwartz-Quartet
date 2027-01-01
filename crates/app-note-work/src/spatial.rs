@@ -236,7 +236,10 @@ impl SpatialIndex {
         if batch.is_empty() {
             return;
         }
-        if batch.len() < 8 {
+        // Only pay for a full R-Tree bulk_load when mutating a significant fraction of the tree;
+        // small batches (e.g. partial eraser splitting 1-20 strokes out of 2,000) are far faster
+        // via incremental O(k log N) updates!
+        if batch.len() < 64 || batch.len() * 4 < self.by_key.len() {
             for entry in batch {
                 self.upsert_raw(entry);
             }
@@ -307,13 +310,13 @@ impl SpatialIndex {
         }
     }
 
-    /// Batch remove: removes many entries in O(N) via `RTree::bulk_load` instead of
-    /// triggering repeated node underflows and subtree re-insertions per deleted item.
+    /// Batch remove: uses incremental O(k log N) removal for small edits and switches to
+    /// O(N log N) `RTree::bulk_load` only when removing a large fraction of the tree.
     pub fn remove_batch(&mut self, keys: &[(EntityKind, EntityId)]) -> usize {
         if keys.is_empty() {
             return 0;
         }
-        if keys.len() < 8 {
+        if keys.len() < 64 || keys.len() * 4 < self.by_key.len() {
             let mut removed = 0;
             for (kind, id) in keys {
                 if self.remove(*kind, id) {
@@ -390,6 +393,34 @@ impl SpatialIndex {
             .collect();
         hits.sort_by(|a, b| a.z_index.cmp(&b.z_index).then_with(|| a.id.cmp(&b.id)));
         hits
+    }
+
+    /// Broad-phase R-Tree query returning candidate stroke IDs whose bounding boxes intersect
+    /// the swept AABB covering `from..to` padded by `radius`. Used by both Partial & Stroke Eraser.
+    pub fn query_stroke_candidates_in_capsule_aabb(
+        &self,
+        page_id: &str,
+        from: Point2D,
+        to: Point2D,
+        radius: f32,
+    ) -> Vec<EntityId> {
+        let Some(page_slot) = self.interner.lookup(page_id) else {
+            return Vec::new();
+        };
+        let r = radius.max(0.5);
+        let min_x = from.x.min(to.x) - r;
+        let min_y = from.y.min(to.y) - r;
+        let max_x = from.x.max(to.x) + r;
+        let max_y = from.y.max(to.y) + r;
+        let env = AABB::from_corners([min_x, min_y], [max_x, max_y]);
+        let mut ids = Vec::new();
+        for entry in self.tree.locate_in_envelope_intersecting(&env) {
+            if entry.kind == EntityKind::Stroke && entry.page_slot == page_slot {
+                ids.push(self.interner.resolve(entry.slot).to_string());
+            }
+        }
+        ids.sort_unstable();
+        ids
     }
 
     /// Two-phase Stroke Eraser query:

@@ -8,12 +8,16 @@ use url::Url;
 pub enum SearchEngine {
     DuckDuckGo,
     Google,
+    Bing,
+    Brave,
 }
 
 impl SearchEngine {
     pub fn from_setting(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
             "google" => Self::Google,
+            "bing" => Self::Bing,
+            "brave" => Self::Brave,
             _ => Self::DuckDuckGo,
         }
     }
@@ -22,6 +26,8 @@ impl SearchEngine {
         let base = match self {
             Self::DuckDuckGo => "https://duckduckgo.com/",
             Self::Google => "https://www.google.com/search",
+            Self::Bing => "https://www.bing.com/search",
+            Self::Brave => "https://search.brave.com/search",
         };
         let mut url = Url::parse(base).expect("static search engine URL is valid");
         url.query_pairs_mut().append_pair("q", query);
@@ -170,13 +176,24 @@ mod tests {
             other => panic!("expected Search, got {other:?}"),
         }
 
-        let single_word = resolve_omnibox("meitnerium", SearchEngine::Google);
+        let single_word = resolve_omnibox("schwartz-quartet", SearchEngine::Google);
         match single_word {
             OmniboxTarget::Search { url, .. } => {
-                assert_eq!(url, "https://www.google.com/search?q=meitnerium");
+                assert_eq!(url, "https://www.google.com/search?q=schwartz-quartet");
             }
             other => panic!("expected Search, got {other:?}"),
         }
+
+        assert_eq!(SearchEngine::from_setting("bing"), SearchEngine::Bing);
+        assert_eq!(SearchEngine::from_setting("brave"), SearchEngine::Brave);
+        assert_eq!(
+            resolve_omnibox("calculus", SearchEngine::Bing).url(),
+            "https://www.bing.com/search?q=calculus"
+        );
+        assert_eq!(
+            resolve_omnibox("calculus", SearchEngine::Brave).url(),
+            "https://search.brave.com/search?q=calculus"
+        );
     }
 
     #[test]

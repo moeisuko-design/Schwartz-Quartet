@@ -6,24 +6,32 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
 use crate::pdf::{PdfError, PdfResult, decode_png_to_rgba, parse_hex_color};
-use crate::schema::{InkStroke, NoteDocument, NotePage, PageBackground, PenKind};
+use crate::schema::{
+    InkStroke, NoteDocument, NotePage, NoteTextItem, PageBackground, PenKind,
+    fountain_segment_widths,
+};
 
 /// Exports a multi-page `.note` document into a standards-compliant PDF 1.4 byte buffer.
-///
-/// - PDF-backed pages embed their pre-rendered crisp PNG background (`rendered_pdf_pages`)
-///   compressed via `/FlateDecode`.
-/// - Blank / Ruled / Grid / Dotted pages draw crisp vector paper patterns.
-/// - Every `InkStroke` (Ballpoint, Fountain, Highlighter with Multiply transparency) is emitted
-///   as crisp vector PDF geometry on top of the page.
 pub fn export_note_to_pdf_bytes(
     doc: &NoteDocument,
     rendered_pdf_pages: &BTreeMap<u32, Vec<u8>>,
+) -> PdfResult<Vec<u8>> {
+    export_note_to_pdf_bytes_with_overlays(doc, rendered_pdf_pages, &BTreeMap::new())
+}
+
+/// Exports a multi-page `.note` document with optional per-page RGBA text overlay PNGs
+/// (supporting Thai, CJK, and custom desktop fonts cleanly alongside pure vector ink strokes).
+pub fn export_note_to_pdf_bytes_with_overlays(
+    doc: &NoteDocument,
+    rendered_pdf_pages: &BTreeMap<u32, Vec<u8>>,
+    rendered_text_overlays: &BTreeMap<String, Vec<u8>>,
 ) -> PdfResult<Vec<u8>> {
     let mut pdf = PdfBuilder::new();
     let catalog_id = pdf.reserve_id();
     let pages_id = pdf.reserve_id();
     let gs_norm_id = pdf.add_object(b"<< /Type /ExtGState /ca 1 /CA 1 /BM /Normal >>");
     let gs_hl_id = pdf.add_object(b"<< /Type /ExtGState /ca 0.35 /CA 0.35 /BM /Multiply >>");
+    let font_id = pdf.add_object(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
 
     let mut page_ids = Vec::with_capacity(doc.pages.len());
 
@@ -35,6 +43,13 @@ pub fn export_note_to_pdf_bytes(
             img_xobj_id = Some(embed_png_as_rgb_xobject(&mut pdf, png_bytes, [255, 255, 255])?);
         }
 
+        let mut txt_xobj_id = None;
+        if let Some(overlay_png) = rendered_text_overlays.get(&page.id)
+            && !overlay_png.is_empty()
+        {
+            txt_xobj_id = Some(embed_png_as_rgba_xobject(&mut pdf, overlay_png)?);
+        }
+
         let mut strokes: Vec<&InkStroke> = doc
             .strokes
             .values()
@@ -42,14 +57,34 @@ pub fn export_note_to_pdf_bytes(
             .collect();
         strokes.sort_by_key(|s| s.z_index);
 
-        let content_stream = build_note_page_stream(page, img_xobj_id.is_some(), &strokes);
+        let mut texts: Vec<&NoteTextItem> = doc
+            .texts
+            .values()
+            .filter(|t| t.page_id == page.id && !t.text.trim().is_empty())
+            .collect();
+        texts.sort_by_key(|t| t.z_index);
+
+        let content_stream = build_note_page_stream(
+            page,
+            img_xobj_id.is_some(),
+            txt_xobj_id.is_some(),
+            &strokes,
+            &texts,
+        );
         let content_id = pdf.add_flate_stream(&content_stream, None)?;
 
         let mut resources = format!(
-            "<< /ExtGState << /GS0 {gs_norm_id} 0 R /GS1 {gs_hl_id} 0 R >>"
+            "<< /ExtGState << /GS0 {gs_norm_id} 0 R /GS1 {gs_hl_id} 0 R >> /Font << /F1 {font_id} 0 R >>"
         );
-        if let Some(im_id) = img_xobj_id {
-            let _ = write!(resources, " /XObject << /Im0 {im_id} 0 R >>");
+        if img_xobj_id.is_some() || txt_xobj_id.is_some() {
+            resources.push_str(" /XObject <<");
+            if let Some(im_id) = img_xobj_id {
+                let _ = write!(resources, " /Im0 {im_id} 0 R");
+            }
+            if let Some(tx_id) = txt_xobj_id {
+                let _ = write!(resources, " /ImTxt {tx_id} 0 R");
+            }
+            resources.push_str(" >>");
         }
         resources.push_str(" >>");
 
@@ -136,7 +171,34 @@ fn embed_png_as_rgb_xobject(
     pdf.add_flate_stream(&rgb, Some(&extra_dict))
 }
 
-fn build_note_page_stream(page: &NotePage, has_image_bg: bool, strokes: &[&InkStroke]) -> Vec<u8> {
+fn embed_png_as_rgba_xobject(pdf: &mut PdfBuilder, png_bytes: &[u8]) -> PdfResult<u32> {
+    let (w, h, rgba) = decode_png_to_rgba(png_bytes)?;
+    let px_count = (w as usize) * (h as usize);
+    let mut rgb = Vec::with_capacity(px_count * 3);
+    let mut alpha = Vec::with_capacity(px_count);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+        alpha.push(px[3]);
+    }
+    let smask_dict = format!(
+        "/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8"
+    );
+    let smask_id = pdf.add_flate_stream(&alpha, Some(&smask_dict))?;
+    let rgb_dict = format!(
+        "/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask {smask_id} 0 R"
+    );
+    pdf.add_flate_stream(&rgb, Some(&rgb_dict))
+}
+
+fn build_note_page_stream(
+    page: &NotePage,
+    has_image_bg: bool,
+    has_text_overlay: bool,
+    strokes: &[&InkStroke],
+    texts: &[&NoteTextItem],
+) -> Vec<u8> {
     let w = page.width.max(1.0);
     let h = page.height.max(1.0);
     let mut out = String::with_capacity(4096);
@@ -202,7 +264,46 @@ fn build_note_page_stream(page: &NotePage, has_image_bg: bool, strokes: &[&InkSt
         out.push_str("Q\n");
     }
 
+    if has_text_overlay {
+        let _ = writeln!(out, "q\n/GS0 gs\n{w:.2} 0 0 {h:.2} 0 0 cm\n/ImTxt Do\nQ");
+    } else if !texts.is_empty() {
+        let _ = writeln!(out, "q\n/GS0 gs\n0 0 {w:.2} {h:.2} re W n");
+        for item in texts {
+            let rgb = parse_hex_color(&item.color);
+            let r = f32::from(rgb[0]) / 255.0;
+            let g = f32::from(rgb[1]) / 255.0;
+            let b = f32::from(rgb[2]) / 255.0;
+            let fs = item.font_size.clamp(8.0, 96.0);
+            let lh = fs * 1.35;
+            let mut y = h - item.y - fs;
+            for line in item.text.lines() {
+                let escaped = escape_pdf_ascii(line);
+                let _ = writeln!(
+                    out,
+                    "BT\n/F1 {fs:.2} Tf\n{r:.3} {g:.3} {b:.3} rg\n1 0 0 1 {:.2} {:.2} Tm\n({escaped}) Tj\nET",
+                    item.x, y
+                );
+                y -= lh;
+            }
+        }
+        out.push_str("Q\n");
+    }
+
     out.into_bytes()
+}
+
+fn escape_pdf_ascii(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out
 }
 
 fn write_stroke_pdf_ops(out: &mut String, page_height: f32, stroke: &InkStroke) {
@@ -239,13 +340,8 @@ fn write_stroke_pdf_ops(out: &mut String, page_height: f32, stroke: &InkStroke) 
     }
 
     if stroke.pen == PenKind::Fountain {
-        for seg in stroke.points.windows(2) {
-            let press = if seg[1].pressure > 0.0 {
-                seg[1].pressure
-            } else {
-                0.6
-            };
-            let seg_w = (stroke.width * (0.45 + press * 1.1)).max(0.6);
+        let seg_widths = fountain_segment_widths(&stroke.points, stroke.width);
+        for (seg, seg_w) in stroke.points.windows(2).zip(seg_widths) {
             let _ = writeln!(
                 out,
                 "{seg_w:.2} w {:.2} {:.2} m {:.2} {:.2} l S",

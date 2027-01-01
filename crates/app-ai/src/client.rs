@@ -25,7 +25,7 @@ impl Default for AiClient {
 impl AiClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .user_agent("Meitnerium/0.1")
+            .user_agent("SchwartzQuartet/0.1.1")
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
             .build()
             .expect("build reqwest AI client");

@@ -29,6 +29,7 @@ const HOST_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 const JOINER_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const JOINER_APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(65);
 const BAD_PASSCODE_DELAY: Duration = Duration::from_millis(500);
+const PEER_CONTROL_QUEUE_CAP: usize = 2048;
 
 /// Selects real-world internet connectivity (`Default` with N0 relays & hole-punching)
 /// or fast offline loopback (`LoopbackOnly`) for automated tests.
@@ -124,8 +125,17 @@ pub enum RoomEvent {
 
 struct ConnectedPeer {
     info: PeerInfo,
-    tx: mpsc::UnboundedSender<SyncFrame>,
+    tx: mpsc::Sender<SyncFrame>,
     conn: Connection,
+}
+
+impl ConnectedPeer {
+    fn enqueue(&self, frame: SyncFrame) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(frame) {
+            // Disconnect stalled peer so slow/frozen consumers cannot grow host RAM unboundedly.
+            self.conn.close(4u32.into(), b"slow-peer");
+        }
+    }
 }
 
 struct PendingJoinEntry {
@@ -191,7 +201,7 @@ impl HostSharedState {
             peers: peers.clone(),
         };
         for peer in self.peers.values() {
-            let _ = peer.tx.send(frame.clone());
+            peer.enqueue(frame.clone());
         }
         let _ = self.event_tx.send(RoomEvent::PeersChanged {
             peers,
@@ -205,7 +215,7 @@ impl HostSharedState {
             if skip_peer_id.is_some_and(|s| s == pid) {
                 continue;
             }
-            let _ = peer.tx.send(frame.clone());
+            peer.enqueue(frame.clone());
         }
     }
 
@@ -485,7 +495,7 @@ async fn handle_host_peer_connection(
         }
     }
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<SyncFrame>();
+    let (out_tx, mut out_rx) = mpsc::channel::<SyncFrame>(PEER_CONTROL_QUEUE_CAP);
 
     let (assigned_role, init_state, peers_roster) = {
         let provider = {
@@ -664,7 +674,7 @@ enum SessionRoleRuntime {
         my_role: Arc<Mutex<PermissionTier>>,
         am_muted: Arc<Mutex<bool>>,
         peers: Arc<Mutex<Vec<PeerInfo>>>,
-        out_tx: mpsc::UnboundedSender<SyncFrame>,
+        out_tx: mpsc::Sender<SyncFrame>,
         host_conn: Connection,
         reader_task: tokio::task::JoinHandle<()>,
         writer_task: tokio::task::JoinHandle<()>,
@@ -1049,7 +1059,7 @@ impl NoteFriendSession {
             Some((my_peer_id.clone(), am_muted.clone())),
         ));
 
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<SyncFrame>();
+        let (out_tx, mut out_rx) = mpsc::channel::<SyncFrame>(PEER_CONTROL_QUEUE_CAP);
         let writer_task = tokio::spawn(async move {
             while let Some(frame) = out_rx.recv().await {
                 if write_frame(&mut send, &frame, MAX_SYNC_FRAME_BYTES)
@@ -1353,9 +1363,16 @@ impl NoteFriendSession {
                 st.broadcast_frame_except(None, SyncFrame::CrdtUpdate { bytes });
                 Ok(())
             }
-            SessionRoleRuntime::Joiner { out_tx, .. } => out_tx
-                .send(SyncFrame::CrdtUpdate { bytes })
-                .map_err(|_| P2pError::Closed),
+            SessionRoleRuntime::Joiner { out_tx, .. } => {
+                out_tx
+                    .try_send(SyncFrame::CrdtUpdate { bytes })
+                    .map_err(|e| match e {
+                        mpsc::error::TrySendError::Full(_) => {
+                            P2pError::Transport("outbound sync queue full".to_string())
+                        }
+                        mpsc::error::TrySendError::Closed(_) => P2pError::Closed,
+                    })
+            }
         }
     }
 
@@ -1370,9 +1387,16 @@ impl NoteFriendSession {
                 st.broadcast_frame_except(None, SyncFrame::VersionVector { vv });
                 Ok(())
             }
-            SessionRoleRuntime::Joiner { out_tx, .. } => out_tx
-                .send(SyncFrame::VersionVector { vv })
-                .map_err(|_| P2pError::Closed),
+            SessionRoleRuntime::Joiner { out_tx, .. } => {
+                out_tx
+                    .try_send(SyncFrame::VersionVector { vv })
+                    .map_err(|e| match e {
+                        mpsc::error::TrySendError::Full(_) => {
+                            P2pError::Transport("outbound sync queue full".to_string())
+                        }
+                        mpsc::error::TrySendError::Closed(_) => P2pError::Closed,
+                    })
+            }
         }
     }
 
@@ -1385,7 +1409,7 @@ impl NoteFriendSession {
             && let Ok(st) = shared.lock()
             && let Some(peer) = st.peers.get(target_peer_id)
         {
-            let _ = peer.tx.send(SyncFrame::CrdtUpdate { bytes });
+            peer.enqueue(SyncFrame::CrdtUpdate { bytes });
         }
     }
 
@@ -1409,9 +1433,7 @@ impl NoteFriendSession {
             && let Ok(st) = shared.lock()
             && let Some(peer) = st.peers.get(target_peer_id)
         {
-            let _ = peer
-                .tx
-                .send(SyncFrame::AuthoritativeSnapshot { bytes, notice });
+            peer.enqueue(SyncFrame::AuthoritativeSnapshot { bytes, notice });
         }
     }
 
@@ -1495,7 +1517,7 @@ impl NoteFriendSession {
             return Err(P2pError::Transport("peer not found in room".to_string()));
         };
         peer.info.role = clamped;
-        let _ = peer.tx.send(SyncFrame::RoleUpdated { role: clamped });
+        peer.enqueue(SyncFrame::RoleUpdated { role: clamped });
         st.broadcast_roster();
         Ok(())
     }
@@ -1516,7 +1538,7 @@ impl NoteFriendSession {
             }
             if let Some(peer) = st.peers.get_mut(peer_id) {
                 peer.info.muted = muted;
-                let _ = peer.tx.send(SyncFrame::ModerationNotice { muted });
+                peer.enqueue(SyncFrame::ModerationNotice { muted });
             }
             st.broadcast_roster();
         }
@@ -1562,7 +1584,7 @@ impl NoteFriendSession {
             cs.rate_limiter.remove_peer(peer_id);
         }
         if let Some(peer) = kicked_peer {
-            let _ = peer.tx.send(SyncFrame::Kicked {
+            peer.enqueue(SyncFrame::Kicked {
                 reason: reason.to_string(),
             });
             tokio::time::sleep(Duration::from_millis(50)).await;
