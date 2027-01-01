@@ -1,8 +1,3 @@
----
-title: Schwartz Quartet
-
----
-
 >[!Caution]
 >Currently Under Developing
 
